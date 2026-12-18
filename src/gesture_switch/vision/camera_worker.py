@@ -1,4 +1,4 @@
-"""Background QThread webcam capture and MediaPipe 2-hand landmark tracking."""
+"""Smooth, zero-backlog QThread webcam capture and MediaPipe 2-hand landmark tracking."""
 
 from __future__ import annotations
 
@@ -15,23 +15,16 @@ from PySide6.QtCore import QThread, Signal
 from gesture_switch.models import DetectedHand, HandFrame, Landmark
 from gesture_switch.vision.model_downloader import ensure_hand_landmarker_model
 
+STEADY_TARGET_FPS = 24.0
+INFERENCE_MAX_WIDTH = 320
+PREVIEW_MAX_WIDTH = 480
+
 
 class CameraStatus(str, Enum):
     ACTIVE = "active"
     PAUSED = "paused"
     RECONNECTING = "reconnecting"
     ERROR = "error"
-
-
-def compute_target_fps(
-    has_hand: bool,
-    ms_since_last_hand: int,
-    preview_enabled: bool,
-) -> float:
-    """Drop to 6 FPS when idle >2s without preview; run 25 FPS when active."""
-    if preview_enabled or has_hand or ms_since_last_hand < 2000:
-        return 25.0
-    return 6.0
 
 
 def convert_mediapipe_result(
@@ -60,11 +53,9 @@ def convert_mediapipe_result(
             score = float(getattr(cat, "score", 1.0))
 
         if from_mirrored_frame:
-            # Horizontally mirrored input inverts MediaPipe's subject-handedness label
             label = "Right" if raw_label == "Left" else "Left"
             lms = [Landmark(float(p.x), float(p.y), float(p.z)) for p in lm_list]
         else:
-            # Unmirrored webcam frame: keep subject's true Left/Right and mirror X for preview/direction
             label = "Left" if raw_label == "Left" else "Right"
             lms = [Landmark(float(1.0 - p.x), float(p.y), float(p.z)) for p in lm_list]
 
@@ -99,14 +90,26 @@ class _MediaPipeLandmarkerAdapter:
         self._landmarker.close()
 
 
+def _downscale_if_wider(frame: np.ndarray, max_width: int) -> np.ndarray:
+    h, w = frame.shape[:2]
+    if w <= max_width:
+        return frame
+    scale = max_width / float(w)
+    new_h = max(1, int(round(h * scale)))
+    return cv2.resize(frame, (max_width, new_h), interpolation=cv2.INTER_AREA)
+
+
 def _default_capture_factory(camera_index: int) -> cv2.VideoCapture:
     cap = cv2.VideoCapture(camera_index, cv2.CAP_DSHOW)
     if not cap.isOpened():
         cap.release()
         cap = cv2.VideoCapture(camera_index)
     if cap.isOpened():
+        # MJPG avoids slow YUY2 USB bandwidth stalls on Windows webcams
+        cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
         cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
         cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 360)
+        cap.set(cv2.CAP_PROP_FPS, 30)
         cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
     return cap
 
@@ -118,7 +121,7 @@ def _default_landmarker_factory() -> _MediaPipeLandmarkerAdapter:
 
 class CameraWorker(QThread):
     hand_frame_ready = Signal(object)
-    preview_frame_ready = Signal(object, object)
+    preview_available = Signal()
     status_changed = Signal(str, str)
 
     def __init__(
@@ -127,6 +130,7 @@ class CameraWorker(QThread):
         capture_factory: Callable[[int], Any] | None = None,
         landmarker_factory: Callable[[], Any] | None = None,
         retry_interval_sec: float = 3.0,
+        target_fps: float = STEADY_TARGET_FPS,
         parent=None,
     ) -> None:
         super().__init__(parent)
@@ -134,6 +138,7 @@ class CameraWorker(QThread):
         self._capture_factory = capture_factory or _default_capture_factory
         self._landmarker_factory = landmarker_factory or _default_landmarker_factory
         self._retry_interval_sec = float(retry_interval_sec)
+        self._target_fps = float(max(5.0, target_fps))
 
         self._lock = threading.Lock()
         self._running = True
@@ -142,19 +147,37 @@ class CameraWorker(QThread):
         self._reopen_requested = False
         self._last_status: CameraStatus | None = None
 
+        # Single-slot coalescing buffer so Qt GUI never builds up stale frame lag
+        self._latest_preview: tuple[np.ndarray, HandFrame] | None = None
+        self._preview_signal_pending = False
+
     def set_paused(self, paused: bool) -> None:
         with self._lock:
             self._paused = bool(paused)
+            if self._paused:
+                self._latest_preview = None
+                self._preview_signal_pending = False
 
     def set_preview_enabled(self, enabled: bool) -> None:
         with self._lock:
             self._preview_enabled = bool(enabled)
+            if not self._preview_enabled:
+                self._latest_preview = None
+                self._preview_signal_pending = False
 
     def set_camera_index(self, index: int) -> None:
         with self._lock:
             if int(index) != self._camera_index:
                 self._camera_index = int(index)
                 self._reopen_requested = True
+
+    def take_latest_preview(self) -> tuple[np.ndarray, HandFrame] | None:
+        """Atomically pop the newest preview frame (drops older queued frames cleanly)."""
+        with self._lock:
+            item = self._latest_preview
+            self._latest_preview = None
+            self._preview_signal_pending = False
+            return item
 
     def stop(self) -> None:
         with self._lock:
@@ -179,14 +202,14 @@ class CameraWorker(QThread):
             with self._lock:
                 if not self._running:
                     return
-            time.sleep(min(0.03, max(0.0, deadline - time.monotonic())))
+            time.sleep(min(0.015, max(0.0, deadline - time.monotonic())))
 
     def run(self) -> None:
         cap: Any = None
         landmarker: Any = None
         consecutive_failures = 0
-        last_hand_ms = int(time.monotonic() * 1000)
         last_ts_ms = 0
+        frame_period = 1.0 / self._target_fps
 
         try:
             landmarker = self._landmarker_factory()
@@ -210,7 +233,7 @@ class CameraWorker(QThread):
                         self._release_cap(cap)
                         cap = None
                     self._emit_status(CameraStatus.PAUSED, "Đang tạm dừng (đã tắt camera)")
-                    self._sleep_interruptible(0.05)
+                    self._sleep_interruptible(0.04)
                     continue
 
                 if reopen and cap is not None:
@@ -256,19 +279,19 @@ class CameraWorker(QThread):
                         )
                         self._sleep_interruptible(self._retry_interval_sec)
                     else:
-                        self._sleep_interruptible(0.02)
+                        self._sleep_interruptible(0.015)
                     continue
 
-                # Run MediaPipe on UNMIRRORED RGB so subject Left/Right is true anatomical handedness;
-                # convert_mediapipe_result mirrors X to match selfie preview & intuitive swipe direction.
-                rgb = cv2.cvtColor(raw_bgr, cv2.COLOR_BGR2RGB)
+                # Downscale to 320px wide for fast MediaPipe inference on UNMIRRORED RGB
+                small_bgr = _downscale_if_wider(raw_bgr, INFERENCE_MAX_WIDTH)
+                rgb_small = np.ascontiguousarray(cv2.cvtColor(small_bgr, cv2.COLOR_BGR2RGB))
 
                 now_ms = int(time.monotonic() * 1000)
                 ts_ms = max(last_ts_ms + 1, now_ms)
                 last_ts_ms = ts_ms
 
                 try:
-                    mp_result = landmarker.detect_for_video(rgb, ts_ms)
+                    mp_result = landmarker.detect_for_video(rgb_small, ts_ms)
                 except Exception:
                     consecutive_failures += 1
                     if consecutive_failures >= 5:
@@ -281,7 +304,7 @@ class CameraWorker(QThread):
                         )
                         self._sleep_interruptible(self._retry_interval_sec)
                     else:
-                        self._sleep_interruptible(0.03)
+                        self._sleep_interruptible(0.02)
                     continue
 
                 consecutive_failures = 0
@@ -290,23 +313,24 @@ class CameraWorker(QThread):
                 hand_frame = convert_mediapipe_result(
                     mp_result, timestamp_ms=ts_ms, from_mirrored_frame=False
                 )
-
-                has_hand = bool(hand_frame.hands)
-                if has_hand:
-                    last_hand_ms = now_ms
-
                 self.hand_frame_ready.emit(hand_frame)
-                if preview:
-                    mirrored_bgr = cv2.flip(raw_bgr, 1)
-                    self.preview_frame_ready.emit(mirrored_bgr, hand_frame)
 
-                target_fps = compute_target_fps(
-                    has_hand=has_hand,
-                    ms_since_last_hand=max(0, now_ms - last_hand_ms),
-                    preview_enabled=preview,
-                )
+                if preview:
+                    prev_bgr = _downscale_if_wider(raw_bgr, PREVIEW_MAX_WIDTH)
+                    mirrored_rgb = np.ascontiguousarray(
+                        cv2.cvtColor(cv2.flip(prev_bgr, 1), cv2.COLOR_BGR2RGB)
+                    )
+                    should_notify = False
+                    with self._lock:
+                        self._latest_preview = (mirrored_rgb, hand_frame)
+                        if not self._preview_signal_pending:
+                            self._preview_signal_pending = True
+                            should_notify = True
+                    if should_notify:
+                        self.preview_available.emit()
+
                 elapsed = time.monotonic() - loop_start
-                sleep_s = (1.0 / target_fps) - elapsed
+                sleep_s = frame_period - elapsed
                 if sleep_s > 0.002:
                     self._sleep_interruptible(sleep_s)
         finally:

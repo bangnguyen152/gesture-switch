@@ -1,4 +1,4 @@
-"""Main application controller wiring Vision, GestureEngine, Win32, HUD, Studio, and Tray."""
+"""Main application controller wiring Vision, GestureEngine, Win32, Dynamic Island HUD, Studio, and Tray."""
 
 from __future__ import annotations
 
@@ -7,7 +7,6 @@ from pathlib import Path
 import time
 from typing import Any
 
-import numpy as np
 from PySide6.QtCore import QFileInfo, QObject, QTimer
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication, QFileIconProvider
@@ -17,14 +16,15 @@ from gesture_switch.models import (
     AppBinding,
     AppConfig,
     HandFrame,
+    PoseTemplate,
     SwitchAction,
 )
 from gesture_switch.storage.config_store import (
     ConfigStore,
-    build_default_motion_template,
+    create_default_switch_pose,
 )
 from gesture_switch.ui.hud_overlay import HudOverlay
-from gesture_switch.ui.recorder_dialogs import MotionRecorderDialog, PoseRecorderDialog
+from gesture_switch.ui.recorder_dialogs import PoseRecorderDialog, SwitchPoseRecorderDialog
 from gesture_switch.ui.settings_window import SettingsWindow
 from gesture_switch.ui.tray_app import GlobalHotkeyFilter, SystemTrayController
 from gesture_switch.vision.camera_worker import CameraWorker
@@ -69,15 +69,15 @@ class GestureSwitchApp(QObject):
         self._icon_cache: dict[str, QIcon] = {}
         self._paused = False
         self._last_status_text = ""
-        self._active_recorder: PoseRecorderDialog | MotionRecorderDialog | None = None
+        self._active_recorder: PoseRecorderDialog | SwitchPoseRecorderDialog | None = None
 
         self._settings_window = SettingsWindow(
             config=self._config,
             on_config_changed=self._on_config_changed,
             on_toggle_pause=self.toggle_pause,
             on_visibility_changed=self._on_settings_visibility_changed,
-            on_record_motion=self._open_motion_recorder,
-            on_reset_motion=self._reset_motion_template,
+            on_record_switch_pose=self._open_switch_pose_recorder,
+            on_clear_switch_pose=self._clear_switch_pose,
             on_add_binding=self._open_add_binding_dialog,
             on_edit_binding=self._open_edit_binding_dialog,
         )
@@ -105,7 +105,7 @@ class GestureSwitchApp(QObject):
         self._tick_timer.timeout.connect(self._on_switcher_tick)
 
         self._camera.hand_frame_ready.connect(self._on_hand_frame)
-        self._camera.preview_frame_ready.connect(self._on_preview_frame)
+        self._camera.preview_available.connect(self._on_preview_available)
         self._camera.status_changed.connect(self._on_camera_status)
 
     def start(self, show_settings: bool = False) -> None:
@@ -141,9 +141,13 @@ class GestureSwitchApp(QObject):
         if self._paused:
             self._engine.set_live_trigger_enabled(False)
             self._switcher.cancel()
-            self._hud.hide()
+            self._hud.hide_immediately()
+            if self._config.settings.show_hud:
+                self._hud.show_action_toast("Đã tạm dừng Camera", duration_ms=1000)
         else:
             self._engine.set_live_trigger_enabled(self._active_recorder is None)
+            if self._config.settings.show_hud:
+                self._hud.show_action_toast("Đã bật lại Camera", duration_ms=1000)
 
     def _on_camera_status(self, status: str, message: str) -> None:
         self._settings_window.set_camera_status(status, message)
@@ -172,12 +176,16 @@ class GestureSwitchApp(QObject):
                     None,
                 )
                 if binding is not None:
-                    self._hud.show_hold_progress(None)
                     res = self._wm.focus_or_launch(binding.target)
                     if self._config.settings.show_hud:
-                        verb = "Đang chuyển sang" if res == "focused" else "Đang mở"
+                        if res == "focused":
+                            msg = f"Đã chuyển sang {binding.target.display_name}"
+                        elif res == "launched":
+                            msg = f"Đang mở {binding.target.display_name}"
+                        else:
+                            msg = f"Không mở được {binding.target.display_name}"
                         self._hud.show_action_toast(
-                            f"{verb} {binding.target.display_name}",
+                            msg,
                             icon=self._get_exe_icon(binding.target.exe_path),
                         )
             return
@@ -190,12 +198,16 @@ class GestureSwitchApp(QObject):
             )
             self._hud.show_hold_progress(update.hold_progress, icon=icon)
 
-    def _on_preview_frame(self, bgr: np.ndarray, hand_frame: HandFrame) -> None:
+    def _on_preview_available(self) -> None:
+        item = self._camera.take_latest_preview()
+        if item is None:
+            return
+        rgb, hand_frame = item
         if self._active_recorder is not None:
-            self._active_recorder.on_camera_frame(bgr, hand_frame)
+            self._active_recorder.on_camera_frame(rgb, hand_frame)
         if self._settings_window.isVisible():
             self._settings_window.update_camera_preview(
-                bgr, hand_frame, self._last_status_text
+                rgb, hand_frame, self._last_status_text
             )
 
     def _on_switcher_tick(self) -> None:
@@ -234,46 +246,56 @@ class GestureSwitchApp(QObject):
         if not self._paused:
             self._engine.set_live_trigger_enabled(enabled)
 
-    def _open_motion_recorder(self, action: SwitchAction) -> None:
+    def _switch_named_poses(
+        self, exclude_action: SwitchAction | None = None
+    ) -> list[tuple[str, PoseTemplate | None]]:
+        out: list[tuple[str, PoseTemplate | None]] = []
+        if exclude_action != SwitchAction.SWITCH_LEFT:
+            out.append(("Sang app bên trái", self._config.switch_left.pose))
+        if exclude_action != SwitchAction.SWITCH_RIGHT:
+            out.append(("Sang app bên phải", self._config.switch_right.pose))
+        return out
+
+    def _open_switch_pose_recorder(self, action: SwitchAction) -> None:
         current = (
             self._config.switch_left
             if action == SwitchAction.SWITCH_LEFT
             else self._config.switch_right
         )
-        opposite = (
-            self._config.switch_right
-            if action == SwitchAction.SWITCH_LEFT
-            else self._config.switch_left
-        )
-        dlg = MotionRecorderDialog(
+        was_paused = self._paused
+        if was_paused:
+            self.toggle_pause()
+
+        dlg = SwitchPoseRecorderDialog(
             action=action,
-            opposite_template=opposite,
+            existing_bindings=self._config.bindings,
+            extra_named_poses=self._switch_named_poses(exclude_action=action),
             on_live_trigger_pause=self._set_live_from_recorder,
-            initial_mode=current.hand_mode,
+            initial_pose=current,
             parent=self._settings_window,
         )
         self._active_recorder = dlg
         self._camera.set_preview_enabled(True)
         try:
             if dlg.exec():
-                tpl = dlg.result_template()
-                if tpl is not None:
+                updated = dlg.result_switch_binding()
+                if updated is not None:
                     if action == SwitchAction.SWITCH_LEFT:
-                        self._config.switch_left = tpl
+                        self._config.switch_left = updated
                     else:
-                        self._config.switch_right = tpl
+                        self._config.switch_right = updated
                     self._settings_window.refresh_from_config(self._config)
                     self._on_config_changed(self._config)
         finally:
             self._active_recorder = None
             self._camera.set_preview_enabled(self._settings_window.isVisible())
 
-    def _reset_motion_template(self, action: SwitchAction) -> None:
-        tpl = build_default_motion_template(action)
+    def _clear_switch_pose(self, action: SwitchAction) -> None:
+        fresh = create_default_switch_pose(action)
         if action == SwitchAction.SWITCH_LEFT:
-            self._config.switch_left = tpl
+            self._config.switch_left = fresh
         else:
-            self._config.switch_right = tpl
+            self._config.switch_right = fresh
         self._settings_window.refresh_from_config(self._config)
         self._on_config_changed(self._config)
 
@@ -284,6 +306,9 @@ class GestureSwitchApp(QObject):
         self._run_pose_dialog(initial=binding)
 
     def _run_pose_dialog(self, initial: AppBinding | None) -> None:
+        if self._paused:
+            self.toggle_pause()
+
         running = self._wm.list_bindable_running_apps()
         start_menu = self._wm.list_start_menu_apps()
         dlg = PoseRecorderDialog(
@@ -292,6 +317,7 @@ class GestureSwitchApp(QObject):
             existing_bindings=self._config.bindings,
             on_live_trigger_pause=self._set_live_from_recorder,
             initial_binding=initial,
+            extra_named_poses=self._switch_named_poses(),
             parent=self._settings_window,
         )
         self._active_recorder = dlg
@@ -322,7 +348,7 @@ class GestureSwitchApp(QObject):
                 app.removeNativeEventFilter(self._hotkey_filter)
         self._camera.stop()
         self._camera.wait(2500)
-        self._hud.hide()
+        self._hud.hide_immediately()
         self._settings_window.allow_close()
         self._settings_window.close()
         if self._tray is not None:

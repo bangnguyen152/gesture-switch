@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+import html
 
 import numpy as np
 from PySide6.QtCore import Qt
@@ -30,8 +31,8 @@ from gesture_switch.models import (
     BoundaryMode,
     HandFrame,
     HandMode,
-    MotionTemplate,
     SwitchAction,
+    SwitchPoseBinding,
 )
 from gesture_switch.ui.preview_widget import CameraPreviewWidget
 
@@ -48,11 +49,15 @@ QTabBar::tab {
 QTabBar::tab:selected { background: #2563eb; color: #ffffff; }
 QPushButton {
     background-color: #2563eb; color: #ffffff; border: none;
-    border-radius: 7px; padding: 7px 14px; font-weight: 600;
+    border-radius: 7px; padding: 8px 14px; font-weight: 600;
 }
 QPushButton:hover { background-color: #3b82f6; }
 QPushButton[secondary="true"] { background-color: #263047; color: #e2e8f0; }
 QPushButton[secondary="true"]:hover { background-color: #33405e; }
+QPushButton[pauseActive="true"] { background-color: #b45309; color: #fef3c7; }
+QPushButton[pauseActive="true"]:hover { background-color: #d97706; }
+QPushButton[resumeActive="true"] { background-color: #059669; color: #ecfdf5; }
+QPushButton[resumeActive="true"]:hover { background-color: #10b981; }
 QPushButton[danger="true"] { background-color: #7f1d1d; color: #fecaca; }
 QPushButton[danger="true"]:hover { background-color: #991b1b; }
 QComboBox, QLineEdit, QSpinBox, QDoubleSpinBox {
@@ -81,8 +86,8 @@ class SettingsWindow(QMainWindow):
         on_config_changed: Callable[[AppConfig], None],
         on_toggle_pause: Callable[[], None],
         on_visibility_changed: Callable[[bool], None],
-        on_record_motion: Callable[[SwitchAction], None],
-        on_reset_motion: Callable[[SwitchAction], None],
+        on_record_switch_pose: Callable[[SwitchAction], None],
+        on_clear_switch_pose: Callable[[SwitchAction], None],
         on_add_binding: Callable[[], None],
         on_edit_binding: Callable[[AppBinding], None],
         parent=None,
@@ -96,8 +101,8 @@ class SettingsWindow(QMainWindow):
         self._on_config_changed = on_config_changed
         self._on_toggle_pause = on_toggle_pause
         self._on_visibility_changed = on_visibility_changed
-        self._on_record_motion = on_record_motion
-        self._on_reset_motion = on_reset_motion
+        self._on_record_switch_pose = on_record_switch_pose
+        self._on_clear_switch_pose = on_clear_switch_pose
         self._on_add_binding = on_add_binding
         self._on_edit_binding = on_edit_binding
         self._allow_real_close = False
@@ -113,16 +118,17 @@ class SettingsWindow(QMainWindow):
         root.setContentsMargins(14, 14, 14, 14)
         root.setSpacing(14)
 
-        # Left column: Live 2-hand camera preview & status
         left_card = QFrame()
         left_card.setProperty("card", True)
         left_layout = QVBoxLayout(left_card)
         left_layout.setContentsMargins(12, 12, 12, 12)
         left_layout.setSpacing(10)
 
+        top_bar = QHBoxLayout()
         header = QLabel("Camera trực tiếp (2 tay)")
         header.setStyleSheet("font-size: 12pt; font-weight: 700; color: #f8fafc;")
-        left_layout.addWidget(header)
+        top_bar.addWidget(header, 1)
+        left_layout.addLayout(top_bar)
 
         self._preview = CameraPreviewWidget()
         left_layout.addWidget(self._preview, 1)
@@ -132,32 +138,31 @@ class SettingsWindow(QMainWindow):
         self._cam_status_label.setWordWrap(True)
         left_layout.addWidget(self._cam_status_label)
 
-        self._pause_btn = QPushButton("Tạm dừng nhận diện (tắt camera)")
-        self._pause_btn.setProperty("secondary", True)
+        self._pause_btn = QPushButton("⏸ Tạm dừng Camera (tắt webcam)")
+        self._pause_btn.setProperty("pauseActive", True)
         self._pause_btn.clicked.connect(self._on_toggle_pause)
         left_layout.addWidget(self._pause_btn)
 
-        tip = QLabel("Mẹo: Đóng cửa sổ này sẽ thu gọn xuống khay hệ thống và vẫn chạy nền.")
+        tip = QLabel("Đóng cửa sổ sẽ thu gọn xuống khay hệ thống. Dùng phím tắt Ctrl+Alt+G hoặc nút trên để tạm dừng/bật camera bất cứ lúc nào.")
         tip.setStyleSheet("color: #64748b; font-size: 9pt;")
         tip.setWordWrap(True)
         left_layout.addWidget(tip)
 
         root.addWidget(left_card, 5)
 
-        # Right column: Tabs
         tabs = QTabWidget()
-        tabs.addTab(self._build_swipe_tab(), "Chuyển app Trái / Phải")
+        tabs.addTab(self._build_switch_tab(), "Chuyển app Trái / Phải")
         tabs.addTab(self._build_bindings_tab(), "Cử chỉ mở app")
         tabs.addTab(self._build_general_tab(), "Cài đặt chung")
         root.addWidget(tabs, 6)
 
-    def _build_swipe_tab(self) -> QWidget:
+    def _build_switch_tab(self) -> QWidget:
         page = QWidget()
         layout = QVBoxLayout(page)
         layout.setSpacing(12)
 
         desc = QLabel(
-            "Ghi nhớ hành động gạt tay riêng (1 tay hoặc 2 tay) cho việc chuyển sang ứng dụng bên trái / bên phải."
+            "Chỉ cần ghi một dáng tay nhẹ nhàng (1 tay hoặc 2 tay) cho Sang trái / Sang phải — giữ ~0.35s để chuyển app, giữ tiếp để lướt sang app kế tiếp mà không cần vẫy tay."
         )
         desc.setWordWrap(True)
         desc.setStyleSheet("color: #94a3b8;")
@@ -165,25 +170,40 @@ class SettingsWindow(QMainWindow):
 
         self._left_card_info = QLabel()
         self._right_card_info = QLabel()
+        self._left_enable_cb = QCheckBox("Bật")
+        self._right_enable_cb = QCheckBox("Bật")
+        self._left_enable_cb.stateChanged.connect(
+            lambda st: self._toggle_switch_enabled(SwitchAction.SWITCH_LEFT, st == Qt.CheckState.Checked.value)
+        )
+        self._right_enable_cb.stateChanged.connect(
+            lambda st: self._toggle_switch_enabled(SwitchAction.SWITCH_RIGHT, st == Qt.CheckState.Checked.value)
+        )
+
         layout.addWidget(
-            self._make_motion_card(
+            self._make_switch_card(
                 "Sang app bên trái (Alt+Tab ←)",
                 SwitchAction.SWITCH_LEFT,
                 self._left_card_info,
+                self._left_enable_cb,
             )
         )
         layout.addWidget(
-            self._make_motion_card(
+            self._make_switch_card(
                 "Sang app bên phải (Alt+Tab →)",
                 SwitchAction.SWITCH_RIGHT,
                 self._right_card_info,
+                self._right_enable_cb,
             )
         )
         layout.addStretch(1)
         return page
 
-    def _make_motion_card(
-        self, title: str, action: SwitchAction, info_label: QLabel
+    def _make_switch_card(
+        self,
+        title: str,
+        action: SwitchAction,
+        info_label: QLabel,
+        enable_cb: QCheckBox,
     ) -> QFrame:
         card = QFrame()
         card.setProperty("card", True)
@@ -191,22 +211,25 @@ class SettingsWindow(QMainWindow):
         v.setContentsMargins(14, 12, 14, 12)
         v.setSpacing(8)
 
+        head = QHBoxLayout()
         t_lbl = QLabel(title)
         t_lbl.setStyleSheet("font-size: 11pt; font-weight: 700; color: #f8fafc;")
-        v.addWidget(t_lbl)
+        head.addWidget(t_lbl, 1)
+        head.addWidget(enable_cb)
+        v.addLayout(head)
 
         info_label.setStyleSheet("color: #94a3b8;")
         info_label.setWordWrap(True)
         v.addWidget(info_label)
 
         btn_row = QHBoxLayout()
-        rec_btn = QPushButton("Ghi động tác tùy chỉnh")
-        rec_btn.clicked.connect(lambda: self._on_record_motion(action))
-        reset_btn = QPushButton("Khôi phục mặc định")
-        reset_btn.setProperty("secondary", True)
-        reset_btn.clicked.connect(lambda: self._on_reset_motion(action))
+        rec_btn = QPushButton("Ghi cử chỉ")
+        rec_btn.clicked.connect(lambda: self._on_record_switch_pose(action))
+        clear_btn = QPushButton("Xóa cử chỉ")
+        clear_btn.setProperty("secondary", True)
+        clear_btn.clicked.connect(lambda: self._on_clear_switch_pose(action))
         btn_row.addWidget(rec_btn)
-        btn_row.addWidget(reset_btn)
+        btn_row.addWidget(clear_btn)
         btn_row.addStretch(1)
         v.addLayout(btn_row)
         return card
@@ -242,7 +265,6 @@ class SettingsWindow(QMainWindow):
         layout = QVBoxLayout(page)
         layout.setSpacing(12)
 
-        # Camera index
         r1 = QHBoxLayout()
         r1.addWidget(QLabel("Webcam (chỉ số camera):"))
         self._camera_spin = QSpinBox()
@@ -252,7 +274,6 @@ class SettingsWindow(QMainWindow):
         r1.addStretch(1)
         layout.addLayout(r1)
 
-        # Boundary mode
         r2 = QHBoxLayout()
         r2.addWidget(QLabel("Khi chạm app đầu / cuối danh sách:"))
         self._boundary_combo = QComboBox()
@@ -262,27 +283,27 @@ class SettingsWindow(QMainWindow):
         r2.addWidget(self._boundary_combo, 1)
         layout.addLayout(r2)
 
-        # Swipe sensitivity
         r3 = QHBoxLayout()
-        r3.addWidget(QLabel("Độ nhạy nhận diện gạt:"))
-        self._swipe_slider = QSlider(Qt.Orientation.Horizontal)
-        self._swipe_slider.setRange(20, 90)
-        self._swipe_slider.valueChanged.connect(self._emit_settings_update)
-        r3.addWidget(self._swipe_slider, 1)
-        layout.addLayout(r3)
-
-        # Pose sensitivity
-        r4 = QHBoxLayout()
-        r4.addWidget(QLabel("Độ nhạy nhận diện dáng tay tĩnh:"))
+        r3.addWidget(QLabel("Độ nhạy nhận diện cử chỉ:"))
         self._pose_slider = QSlider(Qt.Orientation.Horizontal)
         self._pose_slider.setRange(50, 95)
         self._pose_slider.valueChanged.connect(self._emit_settings_update)
-        r4.addWidget(self._pose_slider, 1)
+        r3.addWidget(self._pose_slider, 1)
+        layout.addLayout(r3)
+
+        r4 = QHBoxLayout()
+        r4.addWidget(QLabel("Thời gian giữ chuyển Trái/Phải (giây):"))
+        self._switch_hold_spin = QDoubleSpinBox()
+        self._switch_hold_spin.setRange(0.15, 1.0)
+        self._switch_hold_spin.setSingleStep(0.05)
+        self._switch_hold_spin.setDecimals(2)
+        self._switch_hold_spin.valueChanged.connect(self._emit_settings_update)
+        r4.addWidget(self._switch_hold_spin)
+        r4.addStretch(1)
         layout.addLayout(r4)
 
-        # Hold duration
         r5 = QHBoxLayout()
-        r5.addWidget(QLabel("Thời gian giữ dáng tay (giây):"))
+        r5.addWidget(QLabel("Thời gian giữ mở app riêng (giây):"))
         self._hold_spin = QDoubleSpinBox()
         self._hold_spin.setRange(0.2, 1.5)
         self._hold_spin.setSingleStep(0.1)
@@ -292,15 +313,14 @@ class SettingsWindow(QMainWindow):
         r5.addStretch(1)
         layout.addLayout(r5)
 
-        # Pause hotkey
         r6 = QHBoxLayout()
-        r6.addWidget(QLabel("Phím tắt Tạm dừng / Tiếp tục:"))
+        r6.addWidget(QLabel("Phím tắt Tạm dừng / Bật lại Camera:"))
         self._hotkey_edit = QLineEdit()
         self._hotkey_edit.editingFinished.connect(self._emit_settings_update)
         r6.addWidget(self._hotkey_edit, 1)
         layout.addLayout(r6)
 
-        self._hud_check = QCheckBox("Hiển thị thanh HUD nổi khi chuyển / giữ cử chỉ")
+        self._hud_check = QCheckBox("Hiển thị thông báo Dynamic Island ở mép trên màn hình")
         self._hud_check.stateChanged.connect(self._emit_settings_update)
         layout.addWidget(self._hud_check)
 
@@ -320,8 +340,10 @@ class SettingsWindow(QMainWindow):
         self._config = config
         self._syncing_ui = True
         try:
-            self._left_card_info.setText(self._motion_summary(config.switch_left))
-            self._right_card_info.setText(self._motion_summary(config.switch_right))
+            self._left_card_info.setText(self._switch_summary(config.switch_left))
+            self._right_card_info.setText(self._switch_summary(config.switch_right))
+            self._left_enable_cb.setChecked(config.switch_left.enabled)
+            self._right_enable_cb.setChecked(config.switch_right.enabled)
             self._rebuild_bindings_list()
 
             s = config.settings
@@ -329,8 +351,8 @@ class SettingsWindow(QMainWindow):
             idx = self._boundary_combo.findData(s.boundary_mode.value)
             if idx >= 0:
                 self._boundary_combo.setCurrentIndex(idx)
-            self._swipe_slider.setValue(int(round(s.swipe_sensitivity * 100)))
             self._pose_slider.setValue(int(round(s.pose_sensitivity * 100)))
+            self._switch_hold_spin.setValue(s.switch_hold_seconds)
             self._hold_spin.setValue(s.pose_hold_seconds)
             self._hotkey_edit.setText(s.pause_hotkey)
             self._hud_check.setChecked(s.show_hud)
@@ -339,9 +361,19 @@ class SettingsWindow(QMainWindow):
             self._syncing_ui = False
 
     @staticmethod
-    def _motion_summary(tpl: MotionTemplate) -> str:
-        origin = "Mẫu mặc định (bàn tay xòe gạt ngang)" if tpl.is_default else "Động tác tùy chỉnh đã ghi nhớ"
-        return f"Trạng thái: {origin}  •  Chế độ tay: {_hand_mode_label(tpl.hand_mode)}"
+    def _switch_summary(sp: SwitchPoseBinding) -> str:
+        if sp.pose is None:
+            return "Chưa ghi cử chỉ — bấm 'Ghi cử chỉ' để giơ dáng tay muốn dùng."
+        return f"Đã ghi nhớ  •  Chế độ tay: {_hand_mode_label(sp.pose.hand_mode)}"
+
+    def _toggle_switch_enabled(self, action: SwitchAction, enabled: bool) -> None:
+        if self._syncing_ui:
+            return
+        if action == SwitchAction.SWITCH_LEFT:
+            self._config.switch_left.enabled = enabled
+        else:
+            self._config.switch_right.enabled = enabled
+        self._on_config_changed(self._config)
 
     def _rebuild_bindings_list(self) -> None:
         while self._bindings_layout.count():
@@ -377,7 +409,9 @@ class SettingsWindow(QMainWindow):
         row.addWidget(enabled_cb)
 
         meta = QVBoxLayout()
-        title = QLabel(f"<b>{binding.name}</b>  →  {binding.target.display_name}")
+        safe_name = html.escape(binding.name)
+        safe_app = html.escape(binding.target.display_name)
+        title = QLabel(f"<b>{safe_name}</b>  →  {safe_app}")
         sub = QLabel(f"{_hand_mode_label(binding.pose.hand_mode)}  •  {binding.target.process_name}")
         sub.setStyleSheet("color: #94a3b8; font-size: 9pt;")
         meta.addWidget(title)
@@ -413,8 +447,8 @@ class SettingsWindow(QMainWindow):
         s.camera_index = int(self._camera_spin.value())
         raw_boundary = self._boundary_combo.currentData()
         s.boundary_mode = BoundaryMode(raw_boundary) if raw_boundary else BoundaryMode.WRAP
-        s.swipe_sensitivity = self._swipe_slider.value() / 100.0
         s.pose_sensitivity = self._pose_slider.value() / 100.0
+        s.switch_hold_seconds = float(self._switch_hold_spin.value())
         s.pose_hold_seconds = float(self._hold_spin.value())
         s.pause_hotkey = self._hotkey_edit.text().strip() or "Ctrl+Alt+G"
         s.show_hud = self._hud_check.isChecked()
@@ -422,17 +456,25 @@ class SettingsWindow(QMainWindow):
         self._on_config_changed(self._config)
 
     def update_camera_preview(
-        self, bgr: np.ndarray, hand_frame: HandFrame, status_text: str
+        self, rgb: np.ndarray, hand_frame: HandFrame, status_text: str
     ) -> None:
-        self._preview.update_frame(bgr, hand_frame, status_text=status_text)
+        self._preview.update_frame(rgb, hand_frame, status_text=status_text)
 
     def set_camera_status(self, status: str, message: str) -> None:
         self._cam_status_label.setText(message)
         if status == "paused":
-            self._pause_btn.setText("Tiếp tục nhận diện (bật camera)")
-            self._preview.set_status_text("Đã tạm dừng (webcam đã tắt)")
+            self._pause_btn.setText("▶ Bật lại Camera")
+            self._pause_btn.setProperty("pauseActive", False)
+            self._pause_btn.setProperty("resumeActive", True)
+            self._preview.clear_preview("Đã tạm dừng camera (đèn webcam đã tắt)")
         else:
-            self._pause_btn.setText("Tạm dừng nhận diện (tắt camera)")
+            self._pause_btn.setText("⏸ Tạm dừng Camera (tắt webcam)")
+            self._pause_btn.setProperty("pauseActive", True)
+            self._pause_btn.setProperty("resumeActive", False)
+            if status in ("reconnecting", "error"):
+                self._preview.clear_preview(message)
+        self._pause_btn.style().unpolish(self._pause_btn)
+        self._pause_btn.style().polish(self._pause_btn)
 
     def allow_close(self) -> None:
         self._allow_real_close = True

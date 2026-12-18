@@ -1,10 +1,11 @@
-"""1-hand and 2-hand static pose matching, hold-to-confirm, recording, and collision checking."""
+"""Unified 1-hand and 2-hand static pose matcher for Switch Left/Right and App Launch bindings."""
 
 from __future__ import annotations
 
 from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import Literal
 
 import numpy as np
 
@@ -22,7 +23,12 @@ from gesture_switch.models import (
     HandMode,
     HoldProgress,
     PoseTemplate,
+    SwitchAction,
+    SwitchPoseBinding,
 )
+
+SWITCH_LEFT_ID = "__switch_left__"
+SWITCH_RIGHT_ID = "__switch_right__"
 
 
 @dataclass(slots=True)
@@ -38,6 +44,18 @@ class PoseRecordResult:
     stable: bool
     error: str | None = None
     collisions: list[CollisionWarning] | None = None
+
+
+@dataclass(slots=True)
+class _PoseEntry:
+    id: str
+    name: str
+    app_name: str
+    exe_path: str
+    kind: Literal["switch_left", "switch_right", "launch_app"]
+    pose: PoseTemplate
+    hold_ms: int
+    repeatable: bool
 
 
 def hand_modes_overlap(a: HandMode, b: HandMode) -> bool:
@@ -98,41 +116,108 @@ class PoseMatcher:
         margin: float = 0.04,
         hold_seconds: float = 0.5,
         cooldown_seconds: float = 1.5,
-        max_steady_speed: float = 0.35,
+        max_steady_speed: float = 0.42,
+        switch_left: SwitchPoseBinding | None = None,
+        switch_right: SwitchPoseBinding | None = None,
+        switch_hold_seconds: float = 0.35,
+        switch_repeat_seconds: float = 0.70,
     ) -> None:
-        self._bindings = list(bindings)
         self._threshold = float(similarity_threshold)
         self._margin = float(margin)
         self._hold_ms = int(max(hold_seconds, 0.05) * 1000)
+        self._switch_hold_ms = int(max(switch_hold_seconds, 0.05) * 1000)
+        self._switch_repeat_ms = int(max(switch_repeat_seconds, 0.25) * 1000)
         self._cooldown_ms = int(max(cooldown_seconds, 0.0) * 1000)
         self._max_steady_speed = float(max_steady_speed)
+
+        self._entries: list[_PoseEntry] = []
+        self._rebuild_entries(bindings, switch_left, switch_right)
 
         self._pos_history: dict[str, deque[tuple[int, float, float]]] = {
             "Left": deque(maxlen=12),
             "Right": deque(maxlen=12),
         }
-        self._active_binding_id: str | None = None
+        self._active_entry_id: str | None = None
         self._hold_start_ms: int | None = None
         self._last_trigger_ms: dict[str, int] = {}
         self._awaiting_release_id: str | None = None
+        self._repeating_switch_id: str | None = None
+        self._last_repeat_ms: int = 0
+
+    def _rebuild_entries(
+        self,
+        bindings: Sequence[AppBinding],
+        switch_left: SwitchPoseBinding | None,
+        switch_right: SwitchPoseBinding | None,
+    ) -> None:
+        entries: list[_PoseEntry] = []
+        if switch_left is not None and switch_left.enabled and switch_left.pose is not None:
+            entries.append(
+                _PoseEntry(
+                    id=SWITCH_LEFT_ID,
+                    name="Sang app bên trái",
+                    app_name="Sang app bên trái",
+                    exe_path="",
+                    kind="switch_left",
+                    pose=switch_left.pose,
+                    hold_ms=self._switch_hold_ms,
+                    repeatable=True,
+                )
+            )
+        if switch_right is not None and switch_right.enabled and switch_right.pose is not None:
+            entries.append(
+                _PoseEntry(
+                    id=SWITCH_RIGHT_ID,
+                    name="Sang app bên phải",
+                    app_name="Sang app bên phải",
+                    exe_path="",
+                    kind="switch_right",
+                    pose=switch_right.pose,
+                    hold_ms=self._switch_hold_ms,
+                    repeatable=True,
+                )
+            )
+        for b in bindings:
+            if not b.enabled:
+                continue
+            entries.append(
+                _PoseEntry(
+                    id=b.id,
+                    name=b.name,
+                    app_name=b.target.display_name,
+                    exe_path=b.target.exe_path,
+                    kind="launch_app",
+                    pose=b.pose,
+                    hold_ms=self._hold_ms,
+                    repeatable=False,
+                )
+            )
+        self._entries = entries
 
     def update_config(
         self,
         bindings: list[AppBinding],
         similarity_threshold: float,
         hold_seconds: float,
+        switch_left: SwitchPoseBinding | None = None,
+        switch_right: SwitchPoseBinding | None = None,
+        switch_hold_seconds: float | None = None,
     ) -> None:
-        self._bindings = list(bindings)
         self._threshold = float(similarity_threshold)
         self._hold_ms = int(max(hold_seconds, 0.05) * 1000)
+        if switch_hold_seconds is not None:
+            self._switch_hold_ms = int(max(switch_hold_seconds, 0.05) * 1000)
+        self._rebuild_entries(bindings, switch_left, switch_right)
         self.reset()
 
     def reset(self) -> None:
         self._pos_history["Left"].clear()
         self._pos_history["Right"].clear()
-        self._active_binding_id = None
+        self._active_entry_id = None
         self._hold_start_ms = None
         self._awaiting_release_id = None
+        self._repeating_switch_id = None
+        self._last_repeat_ms = 0
 
     def _update_and_check_steady(
         self, side: str, hand: DetectedHand, timestamp_ms: int
@@ -140,7 +225,6 @@ class PoseMatcher:
         hist = self._pos_history[side]
         cx, cy = palm_center(hand.landmarks)
         hist.append((timestamp_ms, cx, cy))
-        # Prune older than 180 ms
         while len(hist) > 2 and timestamp_ms - hist[0][0] > 180:
             hist.popleft()
         if len(hist) < 2:
@@ -151,15 +235,13 @@ class PoseMatcher:
             dx = hist[i][1] - hist[i - 1][1]
             dy = hist[i][2] - hist[i - 1][2]
             path += (dx * dx + dy * dy) ** 0.5
-        speed = path / dt_s
-        return speed <= self._max_steady_speed
+        return (path / dt_s) <= self._max_steady_speed
 
     def _score_two_hand(
         self,
         left_hand: DetectedHand,
         right_hand: DetectedHand,
-        bindings: Sequence[AppBinding],
-    ) -> tuple[AppBinding | None, float]:
+    ) -> tuple[_PoseEntry | None, float]:
         l_vec = extract_hand_pose_vector(
             left_hand.landmarks, "Left", mirror_to_canonical=False
         )
@@ -168,58 +250,48 @@ class PoseMatcher:
         )
         rel_vec = extract_relative_wrist_vector(left_hand, right_hand)
 
-        scored: list[tuple[float, AppBinding]] = []
-        for b in bindings:
-            if not b.enabled or b.pose.hand_mode != HandMode.BOTH:
+        scored: list[tuple[float, _PoseEntry]] = []
+        for entry in self._entries:
+            if entry.pose.hand_mode != HandMode.BOTH:
                 continue
-            if b.pose.left_vec is None or b.pose.right_vec is None:
+            if entry.pose.left_vec is None or entry.pose.right_vec is None:
                 continue
-            ls = pose_similarity(l_vec, b.pose.left_vec)
-            rs = pose_similarity(r_vec, b.pose.right_vec)
-            rel = _vec_rel_similarity(rel_vec, b.pose.rel_wrist_vec)
-            score = 0.45 * ls + 0.45 * rs + 0.10 * rel
-            scored.append((score, b))
-
+            ls = pose_similarity(l_vec, entry.pose.left_vec)
+            rs = pose_similarity(r_vec, entry.pose.right_vec)
+            rel = _vec_rel_similarity(rel_vec, entry.pose.rel_wrist_vec)
+            scored.append((0.45 * ls + 0.45 * rs + 0.10 * rel, entry))
         return self._pick_best(scored)
 
     def _score_single_hand(
         self,
         hand: DetectedHand,
-        bindings: Sequence[AppBinding],
-    ) -> tuple[AppBinding | None, float]:
-        # All single-hand poses (EITHER/LEFT/RIGHT) are stored in canonical space while
-        # handedness filtering enforces LEFT/RIGHT constraints cleanly.
+    ) -> tuple[_PoseEntry | None, float]:
         canonical_vec = extract_hand_pose_vector(
             hand.landmarks, hand.handedness, mirror_to_canonical=True
         )
-
-        scored: list[tuple[float, AppBinding]] = []
-        for b in bindings:
-            if not b.enabled or b.pose.hand_mode == HandMode.BOTH:
+        scored: list[tuple[float, _PoseEntry]] = []
+        for entry in self._entries:
+            if entry.pose.hand_mode == HandMode.BOTH or entry.pose.single_vec is None:
                 continue
-            if b.pose.single_vec is None:
+            if entry.pose.hand_mode == HandMode.LEFT and hand.handedness != "Left":
                 continue
-            if b.pose.hand_mode == HandMode.LEFT and hand.handedness != "Left":
+            if entry.pose.hand_mode == HandMode.RIGHT and hand.handedness != "Right":
                 continue
-            if b.pose.hand_mode == HandMode.RIGHT and hand.handedness != "Right":
-                continue
-            score = pose_similarity(canonical_vec, b.pose.single_vec)
-            scored.append((score, b))
-
+            scored.append((pose_similarity(canonical_vec, entry.pose.single_vec), entry))
         return self._pick_best(scored)
 
     def _pick_best(
-        self, scored: list[tuple[float, AppBinding]]
-    ) -> tuple[AppBinding | None, float]:
+        self, scored: list[tuple[float, _PoseEntry]]
+    ) -> tuple[_PoseEntry | None, float]:
         if not scored:
             return None, 0.0
         scored.sort(key=lambda item: item[0], reverse=True)
-        best_score, best_binding = scored[0]
+        best_score, best_entry = scored[0]
         if best_score < self._threshold:
             return None, best_score
         if len(scored) >= 2 and (best_score - scored[1][0]) < self._margin:
             return None, best_score
-        return best_binding, best_score
+        return best_entry, best_score
 
     def process(
         self, frame: HandFrame
@@ -234,68 +306,85 @@ class PoseMatcher:
             if self._update_and_check_steady(side, hand, frame.timestamp_ms):
                 steady_hands[side] = hand
 
-        matched: AppBinding | None = None
-
-        # Priority 1: evaluate 2-hand (BOTH) bindings first when both hands are steady.
+        matched: _PoseEntry | None = None
         if "Left" in steady_hands and "Right" in steady_hands:
             matched, _ = self._score_two_hand(
-                steady_hands["Left"], steady_hands["Right"], self._bindings
+                steady_hands["Left"], steady_hands["Right"]
             )
 
-        # Priority 2: independently evaluate each steady hand for 1-hand bindings.
         if matched is None and steady_hands:
-            best_single: AppBinding | None = None
+            best_single: _PoseEntry | None = None
             best_score = 0.0
             for hand in steady_hands.values():
-                cand, score = self._score_single_hand(hand, self._bindings)
+                cand, score = self._score_single_hand(hand)
                 if cand is not None and score > best_score:
                     best_single = cand
                     best_score = score
             matched = best_single
 
-        # Handle release gating
+        # Release gating for non-repeatable app-launch poses
         if self._awaiting_release_id is not None:
             if matched is None or matched.id != self._awaiting_release_id:
                 self._awaiting_release_id = None
             else:
                 return None, None
 
+        # Clear repeat state if user stopped holding the switch pose
+        if self._repeating_switch_id is not None:
+            if matched is None or matched.id != self._repeating_switch_id:
+                self._repeating_switch_id = None
+                self._last_repeat_ms = 0
+
         if matched is None:
-            self._active_binding_id = None
+            self._active_entry_id = None
             self._hold_start_ms = None
             return None, None
 
-        # Check per-binding cooldown
-        last_ms = self._last_trigger_ms.get(matched.id)
-        if last_ms is not None and (frame.timestamp_ms - last_ms) < self._cooldown_ms:
+        # Gentle repeat step while continuing to hold a switch_left / switch_right pose
+        if matched.repeatable and self._repeating_switch_id == matched.id:
+            if (frame.timestamp_ms - self._last_repeat_ms) >= self._switch_repeat_ms:
+                self._last_repeat_ms = frame.timestamp_ms
+                return GestureEvent(kind=matched.kind, label=matched.name), None
             return None, None
 
-        if self._active_binding_id != matched.id:
-            self._active_binding_id = matched.id
+        # Cooldown check for app-launch poses
+        if not matched.repeatable:
+            last_ms = self._last_trigger_ms.get(matched.id)
+            if last_ms is not None and (frame.timestamp_ms - last_ms) < self._cooldown_ms:
+                return None, None
+
+        if self._active_entry_id != matched.id:
+            self._active_entry_id = matched.id
             self._hold_start_ms = frame.timestamp_ms
 
         assert self._hold_start_ms is not None
         elapsed_ms = max(0, frame.timestamp_ms - self._hold_start_ms)
-        progress = min(1.0, elapsed_ms / self._hold_ms)
+        progress = min(1.0, elapsed_ms / matched.hold_ms)
         hold = HoldProgress(
             binding_id=matched.id,
             binding_name=matched.name,
-            app_name=matched.target.display_name,
-            exe_path=matched.target.exe_path,
+            app_name=matched.app_name,
+            exe_path=matched.exe_path,
             progress=progress,
         )
 
-        if elapsed_ms >= self._hold_ms:
+        if elapsed_ms >= matched.hold_ms:
+            self._active_entry_id = None
+            self._hold_start_ms = None
+            if matched.repeatable:
+                self._repeating_switch_id = matched.id
+                self._last_repeat_ms = frame.timestamp_ms
+                return GestureEvent(kind=matched.kind, label=matched.name), hold
             self._last_trigger_ms[matched.id] = frame.timestamp_ms
             self._awaiting_release_id = matched.id
-            self._active_binding_id = None
-            self._hold_start_ms = None
-            event = GestureEvent(
-                kind="launch_app",
-                binding_id=matched.id,
-                label=f"{matched.name} → {matched.target.display_name}",
+            return (
+                GestureEvent(
+                    kind="launch_app",
+                    binding_id=matched.id,
+                    label=f"{matched.name} → {matched.app_name}",
+                ),
+                hold,
             )
-            return event, hold
 
         return None, hold
 
@@ -307,8 +396,9 @@ def build_pose_template(
     collision_threshold: float = 0.86,
     min_valid_frames: int = 10,
     max_position_std: float = 0.045,
+    extra_named_poses: Sequence[tuple[str, PoseTemplate | None]] = (),
 ) -> PoseRecordResult:
-    """Aggregate recorded frames into a PoseTemplate with stability & collision checks."""
+    """Aggregate recorded frames into a PoseTemplate with stability & unified collision checks."""
     if hand_mode == HandMode.BOTH:
         left_vecs: list[np.ndarray] = []
         right_vecs: list[np.ndarray] = []
@@ -414,6 +504,18 @@ def build_pose_template(
                 CollisionWarning(
                     existing_id=existing.id,
                     existing_name=existing.name,
+                    similarity=sim,
+                )
+            )
+    for label, other_pose in extra_named_poses:
+        if other_pose is None:
+            continue
+        sim = compare_pose_templates(template, other_pose)
+        if sim >= collision_threshold:
+            collisions.append(
+                CollisionWarning(
+                    existing_id=label,
+                    existing_name=label,
                     similarity=sim,
                 )
             )

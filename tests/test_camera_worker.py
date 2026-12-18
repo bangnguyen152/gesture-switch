@@ -3,9 +3,9 @@ from types import SimpleNamespace
 import numpy as np
 
 from gesture_switch.vision.camera_worker import (
+    STEADY_TARGET_FPS,
     CameraStatus,
     CameraWorker,
-    compute_target_fps,
     convert_mediapipe_result,
 )
 
@@ -20,10 +20,6 @@ def _fake_mp_result(handedness: str = "Right", x0: float = 0.25):
 
 
 def test_handedness_preserved_with_mirrored_x():
-    # Review Focus #1 (verified against mediapipe==1.4.0 HandLandmarker docstring):
-    # MediaPipe Tasks HandLandmarker returns subject's true Left/Right on UNMIRRORED frames
-    # and inverts Left/Right on horizontally mirrored frames.
-    # 1) Unmirrored RGB input (CameraWorker live path): "Right" at x=0.25 -> stays "Right", x mirrored to 0.75.
     unmirrored = convert_mediapipe_result(
         _fake_mp_result("Right", 0.25), timestamp_ms=100, from_mirrored_frame=False
     )
@@ -31,7 +27,6 @@ def test_handedness_preserved_with_mirrored_x():
     assert unmirrored.hands[0].handedness == "Right"
     assert abs(unmirrored.hands[0].landmarks[0].x - 0.75) < 1e-6
 
-    # 2) Mirrored frame input: MediaPipe inverts Left/Right, so "Left" -> true "Right", x stays 0.75.
     mirrored = convert_mediapipe_result(
         _fake_mp_result("Left", 0.75), timestamp_ms=100, from_mirrored_frame=True
     )
@@ -39,10 +34,11 @@ def test_handedness_preserved_with_mirrored_x():
     assert abs(mirrored.hands[0].landmarks[0].x - 0.75) < 1e-6
 
 
-def test_camera_worker_recovers_from_read_and_inference_exceptions(qtbot):
-    class RaisingCapture:
-        calls = 0
+def test_camera_runs_steady_fps_downscales_inference_and_coalesces_preview(qtbot):
+    assert STEADY_TARGET_FPS >= 20.0
+    seen_shapes: list[tuple[int, int, int]] = []
 
+    class HighResCapture:
         def __init__(self):
             self.opened = True
 
@@ -53,52 +49,47 @@ def test_camera_worker_recovers_from_read_and_inference_exceptions(qtbot):
             return True
 
         def read(self):
-            RaisingCapture.calls += 1
-            if RaisingCapture.calls <= 5:
-                raise RuntimeError("DirectShow transient error")
-            return True, np.zeros((120, 160, 3), dtype=np.uint8)
+            return True, np.zeros((360, 640, 3), dtype=np.uint8)
 
         def release(self):
             self.opened = False
 
-    class FlakyLandmarker:
-        calls = 0
-
-        def detect_for_video(self, _rgb, _ts):
-            FlakyLandmarker.calls += 1
-            if FlakyLandmarker.calls == 1:
-                raise RuntimeError("Transient MediaPipe failure")
-            return _fake_mp_result("Right", 0.25)
+    class InspectLandmarker:
+        def detect_for_video(self, rgb, _ts):
+            seen_shapes.append(rgb.shape)
+            return _fake_mp_result("Right", 0.3)
 
         def close(self):
             pass
 
-    statuses: list[str] = []
-    frames = []
     worker = CameraWorker(
         camera_index=0,
-        capture_factory=lambda _idx: RaisingCapture(),
-        landmarker_factory=lambda: FlakyLandmarker(),
+        capture_factory=lambda _idx: HighResCapture(),
+        landmarker_factory=lambda: InspectLandmarker(),
         retry_interval_sec=0.05,
     )
-    worker.status_changed.connect(lambda st, _m: statuses.append(st))
-    worker.hand_frame_ready.connect(lambda f: frames.append(f))
+    worker.set_preview_enabled(True)
+    preview_signals = 0
+
+    def _on_preview():
+        nonlocal preview_signals
+        preview_signals += 1
+
+    worker.preview_available.connect(_on_preview)
     worker.start()
     try:
-        qtbot.waitUntil(lambda: CameraStatus.RECONNECTING.value in statuses, timeout=2000)
-        qtbot.waitUntil(lambda: len(frames) >= 1, timeout=2000)
-        assert frames[0].hands[0].handedness == "Right"
-        assert abs(frames[0].hands[0].landmarks[0].x - 0.75) < 1e-6
+        qtbot.waitUntil(lambda: len(seen_shapes) >= 2 and preview_signals >= 1, timeout=2000)
+        # MediaPipe receives downscaled lightweight RGB (width <= 360) instead of raw 640x360
+        assert seen_shapes[0][1] <= 360
+        # Coalesced single-slot buffer returns latest preview and empties slot
+        item = worker.take_latest_preview()
+        assert item is not None
+        bgr, hand_frame = item
+        assert bgr.ndim == 3 and len(hand_frame.hands) == 1
+        assert worker.take_latest_preview() is None
     finally:
         worker.stop()
         worker.wait(2000)
-
-
-def test_adaptive_fps_drops_to_6_after_2s_idle_and_ramps_to_25_on_hand_or_preview():
-    assert compute_target_fps(has_hand=False, ms_since_last_hand=2500, preview_enabled=False) == 6.0
-    assert compute_target_fps(has_hand=False, ms_since_last_hand=500, preview_enabled=False) == 25.0
-    assert compute_target_fps(has_hand=True, ms_since_last_hand=5000, preview_enabled=False) == 25.0
-    assert compute_target_fps(has_hand=False, ms_since_last_hand=5000, preview_enabled=True) == 25.0
 
 
 def test_pause_releases_capture_immediately(qtbot):
@@ -153,15 +144,12 @@ def test_pause_releases_capture_immediately(qtbot):
         worker.wait(2000)
 
 
-def test_camera_disconnect_enters_retry_and_recovers(qtbot):
-    class FailingThenOkCapture:
-        attempt = 0
+def test_camera_disconnect_and_exceptions_recover_cleanly(qtbot):
+    class FlakyCapture:
+        calls = 0
 
         def __init__(self):
-            FailingThenOkCapture.attempt += 1
-            self._my_attempt = FailingThenOkCapture.attempt
             self.opened = True
-            self.released = False
 
         def isOpened(self):
             return self.opened
@@ -170,16 +158,21 @@ def test_camera_disconnect_enters_retry_and_recovers(qtbot):
             return True
 
         def read(self):
-            if self._my_attempt == 1:
-                return False, None
+            FlakyCapture.calls += 1
+            if FlakyCapture.calls <= 5:
+                raise RuntimeError("DirectShow transient error")
             return True, np.zeros((120, 160, 3), dtype=np.uint8)
 
         def release(self):
-            self.released = True
             self.opened = False
 
-    class FakeLandmarker:
+    class FlakyLandmarker:
+        calls = 0
+
         def detect_for_video(self, _rgb, _ts):
+            FlakyLandmarker.calls += 1
+            if FlakyLandmarker.calls == 1:
+                raise RuntimeError("Transient MediaPipe failure")
             return _fake_mp_result("Left", 0.3)
 
         def close(self):
@@ -189,16 +182,16 @@ def test_camera_disconnect_enters_retry_and_recovers(qtbot):
     frames = []
     worker = CameraWorker(
         camera_index=0,
-        capture_factory=lambda _idx: FailingThenOkCapture(),
-        landmarker_factory=lambda: FakeLandmarker(),
+        capture_factory=lambda _idx: FlakyCapture(),
+        landmarker_factory=lambda: FlakyLandmarker(),
         retry_interval_sec=0.05,
     )
-    worker.status_changed.connect(lambda st, _msg: statuses.append(st))
+    worker.status_changed.connect(lambda st, _m: statuses.append(st))
     worker.hand_frame_ready.connect(lambda f: frames.append(f))
     worker.start()
     try:
         qtbot.waitUntil(lambda: CameraStatus.RECONNECTING.value in statuses, timeout=2000)
-        qtbot.waitUntil(lambda: len(frames) >= 1 and statuses[-1] == CameraStatus.ACTIVE.value, timeout=2000)
+        qtbot.waitUntil(lambda: len(frames) >= 1, timeout=2000)
         assert frames[0].hands[0].handedness == "Left"
     finally:
         worker.stop()

@@ -72,6 +72,13 @@ class AppBinding:
 
 
 @dataclass(slots=True)
+class SwitchPoseBinding:
+    action: SwitchAction
+    enabled: bool = True
+    pose: PoseTemplate | None = None
+
+
+@dataclass(slots=True)
 class MotionTrack:
     trajectory: list[tuple[float, float]]
     posture_vec: list[float]
@@ -93,9 +100,9 @@ class MotionTemplate:
 @dataclass(slots=True)
 class GeneralSettings:
     camera_index: int = 0
-    swipe_sensitivity: float = 0.65
     pose_sensitivity: float = 0.78
     pose_hold_seconds: float = 0.5
+    switch_hold_seconds: float = 0.35
     boundary_mode: BoundaryMode = BoundaryMode.WRAP
     show_hud: bool = True
     pause_hotkey: str = "Ctrl+Alt+G"
@@ -106,8 +113,8 @@ class GeneralSettings:
 class AppConfig:
     version: int
     settings: GeneralSettings
-    switch_left: MotionTemplate
-    switch_right: MotionTemplate
+    switch_left: SwitchPoseBinding
+    switch_right: SwitchPoseBinding
     bindings: list[AppBinding] = field(default_factory=list)
 
 

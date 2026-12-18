@@ -34,18 +34,25 @@ class CameraPreviewWidget(QWidget):
 
     def update_frame(
         self,
-        bgr_image: np.ndarray,
+        rgb_image: np.ndarray,
         hand_frame: HandFrame,
         status_text: str = "",
         trail_points: list[tuple[float, float]] | None = None,
     ) -> None:
-        h, w, ch = bgr_image.shape
-        rgb = np.ascontiguousarray(bgr_image[:, :, ::-1])
-        self._image = QImage(rgb.data, w, h, ch * w, QImage.Format.Format_RGB888).copy()
+        h, w, ch = rgb_image.shape
+        buf = np.ascontiguousarray(rgb_image)
+        self._image = QImage(buf.data, w, h, ch * w, QImage.Format.Format_RGB888).copy()
         self._hand_frame = hand_frame
         if status_text:
             self._status_text = status_text
         self._trail = list(trail_points) if trail_points else []
+        self.update()
+
+    def clear_preview(self, status_text: str) -> None:
+        self._image = None
+        self._hand_frame = None
+        self._trail = []
+        self._status_text = status_text
         self.update()
 
     def paintEvent(self, _event) -> None:
@@ -60,7 +67,7 @@ class CameraPreviewWidget(QWidget):
             scaled = self._image.scaled(
                 rect.size(),
                 Qt.AspectRatioMode.KeepAspectRatio,
-                Qt.TransformationMode.SmoothTransformation,
+                Qt.TransformationMode.FastTransformation,
             )
             x0 = (rect.width() - scaled.width()) // 2
             y0 = (rect.height() - scaled.height()) // 2

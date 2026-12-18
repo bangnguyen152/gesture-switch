@@ -12,16 +12,18 @@ from gesture_switch.models import (
     HandFrame,
     HandMode,
     PoseTemplate,
+    SwitchAction,
+    SwitchPoseBinding,
 )
 from gesture_switch.storage.config_store import ConfigStore
 from gesture_switch.ui.settings_window import SettingsWindow
 from gesture_switch.windows.window_manager import WindowInfo, WindowManager
-from tests.conftest import make_open_palm, make_peace_sign, shift_and_scale
+from tests.conftest import make_fist, make_peace_sign
 
 
 class _FakeCameraWorker(QObject):
     hand_frame_ready = Signal(object)
-    preview_frame_ready = Signal(object, object)
+    preview_available = Signal()
     status_changed = Signal(str, str)
 
     def __init__(self) -> None:
@@ -49,6 +51,9 @@ class _FakeCameraWorker(QObject):
     def set_camera_index(self, idx: int) -> None:
         self.camera_index = idx
 
+    def take_latest_preview(self):
+        return None
+
     def stop(self) -> None:
         self.stopped = True
 
@@ -65,8 +70,8 @@ def test_closing_settings_window_hides_to_tray_and_disables_preview(qtbot, tmp_p
         on_config_changed=lambda _c: None,
         on_toggle_pause=lambda: None,
         on_visibility_changed=vis_events.append,
-        on_record_motion=lambda _a: None,
-        on_reset_motion=lambda _a: None,
+        on_record_switch_pose=lambda _a: None,
+        on_clear_switch_pose=lambda _a: None,
         on_add_binding=lambda: None,
         on_edit_binding=lambda _b: None,
     )
@@ -86,8 +91,8 @@ def test_settings_window_updates_boundary_mode_and_persists_config(qtbot, tmp_pa
         on_config_changed=store.save,
         on_toggle_pause=lambda: None,
         on_visibility_changed=lambda _v: None,
-        on_record_motion=lambda _a: None,
-        on_reset_motion=lambda _a: None,
+        on_record_switch_pose=lambda _a: None,
+        on_clear_switch_pose=lambda _a: None,
         on_add_binding=lambda: None,
         on_edit_binding=lambda _b: None,
     )
@@ -97,9 +102,17 @@ def test_settings_window_updates_boundary_mode_and_persists_config(qtbot, tmp_pa
     assert reloaded.settings.boundary_mode == BoundaryMode.STOP
 
 
-def test_end_to_end_pipeline_routes_swipe_and_pose_events_with_mock_camera(qtbot, tmp_path: Path):
+def test_end_to_end_pipeline_routes_switch_pose_and_app_pose_with_mock_camera(qtbot, tmp_path: Path):
     store = ConfigStore(tmp_path / "config.json")
     cfg = store.load()
+
+    fist_vec = extract_hand_pose_vector(make_fist(), "Right", mirror_to_canonical=True).tolist()
+    cfg.switch_left = SwitchPoseBinding(
+        action=SwitchAction.SWITCH_LEFT,
+        enabled=True,
+        pose=PoseTemplate(hand_mode=HandMode.EITHER, single_vec=fist_vec),
+    )
+
     peace_vec = extract_hand_pose_vector(make_peace_sign(), "Right", mirror_to_canonical=True).tolist()
     cfg.bindings.append(
         AppBinding(
@@ -135,22 +148,18 @@ def test_end_to_end_pipeline_routes_swipe_and_pose_events_with_mock_camera(qtbot
     )
     app_ctrl.start()
     try:
-        # 1. Emit right->left open-palm swipe -> wraps from 0 to 1 (Browser, hwnd=20)
-        for i in range(10):
-            dx = 0.22 - (0.44 * i / 9.0)
-            fake_cam.hand_frame_ready.emit(
-                HandFrame(i * 35, [DetectedHand("Right", shift_and_scale(make_open_palm(), dx=dx))])
-            )
+        # 1. Hold static switch_left pose (fist, >= 0.35s) -> wraps from 0 to 1 (Browser, hwnd=20)
+        for ts in (0, 200, 400):
+            fake_cam.hand_frame_ready.emit(HandFrame(ts, [DetectedHand("Right", make_fist())]))
         assert focused == [20]
 
-        # 2. Emit steady peace sign hold (>0.5s) -> launches Chrome
-        for ts in (1000, 1250, 1600):
-            fake_cam.hand_frame_ready.emit(
-                HandFrame(ts, [DetectedHand("Right", make_peace_sign())])
-            )
+        # Release briefly, then hold static peace sign (>= 0.5s) -> launches Chrome
+        fake_cam.hand_frame_ready.emit(HandFrame(500, []))
+        for ts in (600, 900, 1150):
+            fake_cam.hand_frame_ready.emit(HandFrame(ts, [DetectedHand("Right", make_peace_sign())]))
         assert launched == [r"C:\Apps\chrome.exe"]
 
-        # 3. Toggle pause -> releases camera via camera_worker.set_paused(True)
+        # 3. Toggle pause -> releases camera immediately via set_paused(True)
         app_ctrl.toggle_pause()
         assert fake_cam.paused is True
     finally:
