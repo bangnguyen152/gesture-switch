@@ -24,6 +24,13 @@ class SwitchAction(str, Enum):
     SWITCH_RIGHT = "switch_right"
 
 
+class HudEffectStyle(str, Enum):
+    APPLE_GLOW = "apple_glow"
+    AURORA_WAVE = "aurora_wave"
+    CYBER_PULSE = "cyber_pulse"
+    MINIMAL_GLASS = "minimal_glass"
+
+
 @dataclass(slots=True)
 class Landmark:
     x: float
@@ -105,6 +112,7 @@ class GeneralSettings:
     switch_hold_seconds: float = 0.35
     boundary_mode: BoundaryMode = BoundaryMode.WRAP
     show_hud: bool = True
+    hud_effect_style: HudEffectStyle = HudEffectStyle.APPLE_GLOW
     pause_hotkey: str = "Ctrl+Alt+G"
     start_with_windows: bool = False
 

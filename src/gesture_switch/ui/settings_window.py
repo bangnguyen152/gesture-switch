@@ -31,6 +31,7 @@ from gesture_switch.models import (
     BoundaryMode,
     HandFrame,
     HandMode,
+    HudEffectStyle,
     SwitchAction,
     SwitchPoseBinding,
 )
@@ -90,6 +91,7 @@ class SettingsWindow(QMainWindow):
         on_clear_switch_pose: Callable[[SwitchAction], None],
         on_add_binding: Callable[[], None],
         on_edit_binding: Callable[[AppBinding], None],
+        on_preview_hud: Callable[[], None] | None = None,
         parent=None,
     ) -> None:
         super().__init__(parent)
@@ -105,6 +107,7 @@ class SettingsWindow(QMainWindow):
         self._on_clear_switch_pose = on_clear_switch_pose
         self._on_add_binding = on_add_binding
         self._on_edit_binding = on_edit_binding
+        self._on_preview_hud = on_preview_hud
         self._allow_real_close = False
         self._syncing_ui = False
 
@@ -324,6 +327,21 @@ class SettingsWindow(QMainWindow):
         self._hud_check.stateChanged.connect(self._emit_settings_update)
         layout.addWidget(self._hud_check)
 
+        r_fx = QHBoxLayout()
+        r_fx.addWidget(QLabel("Hiệu ứng Dynamic Island:"))
+        self._effect_combo = QComboBox()
+        self._effect_combo.addItem("Apple Glow (Mượt & Đàn hồi)", HudEffectStyle.APPLE_GLOW.value)
+        self._effect_combo.addItem("Cực quang Aurora (Viền 7 sắc + Hạt sáng)", HudEffectStyle.AURORA_WAVE.value)
+        self._effect_combo.addItem("Xung năng lượng Cyber (Quét sáng + Sóng đôi)", HudEffectStyle.CYBER_PULSE.value)
+        self._effect_combo.addItem("Kính tối giản (Gọn nhẹ, ít hiệu ứng)", HudEffectStyle.MINIMAL_GLASS.value)
+        self._effect_combo.currentIndexChanged.connect(self._emit_settings_update)
+        r_fx.addWidget(self._effect_combo, 1)
+        preview_fx_btn = QPushButton("✨ Xem thử")
+        preview_fx_btn.setProperty("secondary", True)
+        preview_fx_btn.clicked.connect(lambda: self._on_preview_hud() if self._on_preview_hud else None)
+        r_fx.addWidget(preview_fx_btn)
+        layout.addLayout(r_fx)
+
         self._autostart_check = QCheckBox("Tự khởi động cùng Windows")
         self._autostart_check.stateChanged.connect(self._emit_settings_update)
         layout.addWidget(self._autostart_check)
@@ -356,6 +374,9 @@ class SettingsWindow(QMainWindow):
             self._hold_spin.setValue(s.pose_hold_seconds)
             self._hotkey_edit.setText(s.pause_hotkey)
             self._hud_check.setChecked(s.show_hud)
+            fx_idx = self._effect_combo.findData(s.hud_effect_style.value)
+            if fx_idx >= 0:
+                self._effect_combo.setCurrentIndex(fx_idx)
             self._autostart_check.setChecked(s.start_with_windows)
         finally:
             self._syncing_ui = False
@@ -452,6 +473,8 @@ class SettingsWindow(QMainWindow):
         s.pose_hold_seconds = float(self._hold_spin.value())
         s.pause_hotkey = self._hotkey_edit.text().strip() or "Ctrl+Alt+G"
         s.show_hud = self._hud_check.isChecked()
+        raw_fx = self._effect_combo.currentData()
+        s.hud_effect_style = HudEffectStyle(raw_fx) if raw_fx else HudEffectStyle.APPLE_GLOW
         s.start_with_windows = self._autostart_check.isChecked()
         self._on_config_changed(self._config)
 

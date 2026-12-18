@@ -17,6 +17,7 @@ from gesture_switch.models import (
     BoundaryMode,
     GeneralSettings,
     HandMode,
+    HudEffectStyle,
     PoseTemplate,
     SwitchAction,
     SwitchPoseBinding,
@@ -132,6 +133,7 @@ def _serialize_config(config: AppConfig) -> dict[str, Any]:
             "switch_hold_seconds": float(s.switch_hold_seconds),
             "boundary_mode": s.boundary_mode.value,
             "show_hud": bool(s.show_hud),
+            "hud_effect_style": s.hud_effect_style.value,
             "pause_hotkey": str(s.pause_hotkey),
             "start_with_windows": bool(s.start_with_windows),
         },
@@ -152,6 +154,9 @@ def _deserialize_config(raw: dict[str, Any]) -> AppConfig:
         switch_hold_seconds=float(s_raw.get("switch_hold_seconds", 0.35)),
         boundary_mode=BoundaryMode(s_raw.get("boundary_mode", BoundaryMode.WRAP.value)),
         show_hud=bool(s_raw.get("show_hud", True)),
+        hud_effect_style=HudEffectStyle(
+            s_raw.get("hud_effect_style", HudEffectStyle.APPLE_GLOW.value)
+        ),
         pause_hotkey=str(s_raw.get("pause_hotkey", "Ctrl+Alt+G")),
         start_with_windows=bool(s_raw.get("start_with_windows", False)),
     )

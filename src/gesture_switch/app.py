@@ -64,7 +64,7 @@ class GestureSwitchApp(QObject):
         self._camera = camera_worker or CameraWorker(
             camera_index=self._config.settings.camera_index
         )
-        self._hud = HudOverlay()
+        self._hud = HudOverlay(effect_style=self._config.settings.hud_effect_style)
         self._icon_provider = QFileIconProvider()
         self._icon_cache: dict[str, QIcon] = {}
         self._paused = False
@@ -80,6 +80,7 @@ class GestureSwitchApp(QObject):
             on_clear_switch_pose=self._clear_switch_pose,
             on_add_binding=self._open_add_binding_dialog,
             on_edit_binding=self._open_edit_binding_dialog,
+            on_preview_hud=self._hud.show_effect_preview,
         )
 
         self._tray: SystemTrayController | None = None
@@ -165,11 +166,11 @@ class GestureSwitchApp(QObject):
             if update.event.kind == "switch_left":
                 state = self._switcher.step(SwitchAction.SWITCH_LEFT, now_ms)
                 if self._config.settings.show_hud:
-                    self._hud.show_switcher(state, self._get_exe_icon)
+                    self._hud.show_switcher(state, self._get_exe_icon, direction=-1)
             elif update.event.kind == "switch_right":
                 state = self._switcher.step(SwitchAction.SWITCH_RIGHT, now_ms)
                 if self._config.settings.show_hud:
-                    self._hud.show_switcher(state, self._get_exe_icon)
+                    self._hud.show_switcher(state, self._get_exe_icon, direction=1)
             elif update.event.kind == "launch_app" and update.event.binding_id:
                 binding = next(
                     (b for b in self._config.bindings if b.id == update.event.binding_id),
@@ -223,6 +224,7 @@ class GestureSwitchApp(QObject):
         self._store.save(config)
         self._engine.update_config(config)
         self._switcher.set_boundary_mode(config.settings.boundary_mode)
+        self._hud.set_effect_style(config.settings.hud_effect_style)
         self._camera.set_camera_index(config.settings.camera_index)
 
         if self._hotkey_filter is not None:
