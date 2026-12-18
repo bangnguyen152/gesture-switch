@@ -86,12 +86,50 @@ def test_return_stroke_does_not_trigger_opposite_swipe():
     cfg = create_default_config()
     matcher = MotionMatcher(cfg.switch_left, cfg.switch_right, cooldown_seconds=0.55)
 
+    # Swipe right -> left (0..280ms)
     swipe_left_frames = _make_swipe_clip(make_open_palm, "Right", 0.22, -0.22, start_ms=0, steps=9, step_ms=35)
-    return_frames = _make_swipe_clip(make_open_palm, "Right", -0.22, 0.22, start_ms=315, steps=11, step_ms=35)
+    # Realistic brief apex pause at t=320..360ms, followed by return stroke left -> right
+    # spanning PAST the 550ms cooldown (up to 920ms)! Must NOT preload buffer and fire switch_right.
+    apex_pause = [
+        HandFrame(320, [DetectedHand("Right", shift_and_scale(make_open_palm(), dx=-0.22))]),
+        HandFrame(360, [DetectedHand("Right", shift_and_scale(make_open_palm(), dx=-0.22))]),
+    ]
+    return_frames = _make_swipe_clip(make_open_palm, "Right", -0.22, 0.22, start_ms=400, steps=14, step_ms=40)
 
-    events = [matcher.process(f) for f in swipe_left_frames + return_frames]
+    events = [matcher.process(f) for f in swipe_left_frames + apex_pause + return_frames]
     triggered = [e.kind for e in events if e is not None]
     assert triggered == ["switch_left"]
+
+
+def test_fidgeting_second_hand_does_not_lock_out_swiping_hand_reset():
+    cfg = create_default_config()
+    matcher = MotionMatcher(cfg.switch_left, cfg.switch_right, cooldown_seconds=0.55)
+
+    # First swipe with Right hand (0..280ms) -> triggers switch_left
+    first_swipe = _make_swipe_clip(make_open_palm, "Right", 0.22, -0.22, start_ms=0, steps=9, step_ms=35)
+    ev1 = [e.kind for f in first_swipe if (e := matcher.process(f)) is not None]
+    assert ev1 == ["switch_left"]
+
+    # During & after cooldown (350..950ms), Right hand rests at start (+0.22) while Left hand fidgets continuously!
+    for i in range(15):
+        ts = 350 + i * 45
+        left_x = -0.25 + (0.04 if i % 2 == 0 else -0.04)
+        fidget_left = DetectedHand("Left", shift_and_scale(mirror_hand_x(make_fist()), dx=left_x))
+        still_right = DetectedHand("Right", shift_and_scale(make_open_palm(), dx=0.22))
+        assert matcher.process(HandFrame(ts, [fidget_left, still_right])) is None
+
+    # Second swipe with Right hand (1050..1365ms) while Left still fidgets -> MUST trigger switch_left again!
+    second_events = []
+    for i in range(10):
+        ts = 1050 + i * 35
+        dx = 0.22 - (0.44 * i / 9.0)
+        left_x = -0.25 + (0.04 if i % 2 == 0 else -0.04)
+        fidget_left = DetectedHand("Left", shift_and_scale(mirror_hand_x(make_fist()), dx=left_x))
+        swiping_right = DetectedHand("Right", shift_and_scale(make_open_palm(), dx=dx))
+        ev = matcher.process(HandFrame(ts, [fidget_left, swiping_right]))
+        if ev is not None:
+            second_events.append(ev.kind)
+    assert second_events == ["switch_left"]
 
 
 def test_resting_other_hand_does_not_block_single_hand_motion():

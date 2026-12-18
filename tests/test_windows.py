@@ -160,3 +160,38 @@ def test_focus_or_launch_prefers_running_exe_and_launches_when_missing():
     # Launch when not running
     assert wm.focus_or_launch(AppTarget("Code", r"C:\Apps\Code.exe", "Code.exe")) == "launched"
     assert launched == [r"C:\Apps\Code.exe"]
+
+
+def test_switcher_session_cancel_clears_deferred_minimized_restore():
+    windows = [_win(1, "A"), _win(2, "B", minimized=True)]
+    calls: list[tuple[int, bool]] = []
+    session = SwitcherSession(
+        lambda: list(windows),
+        lambda hwnd, restore: (calls.append((hwnd, restore)) or True),
+        minimized_restore_delay_ms=800,
+    )
+    session.step(SwitchAction.SWITCH_RIGHT, now_ms=0)
+    session.cancel()
+    st = session.tick(now_ms=1000)
+    assert st.active is False
+    assert calls == []
+
+
+def test_win32_ctypes_bindings_have_64bit_safe_signatures():
+    from gesture_switch.windows import window_manager as wm_mod
+
+    assert wm_mod._kernel32.OpenProcess.restype is not None
+    assert wm_mod._user32.GetForegroundWindow.restype is not None
+    assert wm_mod._user32.SetForegroundWindow.argtypes is not None
+
+
+def test_resolve_target_from_shortcut_uses_exe_process_name(monkeypatch):
+    from gesture_switch.windows.window_manager import target_from_file_path
+
+    monkeypatch.setattr(
+        "gesture_switch.windows.window_manager.resolve_shortcut_target",
+        lambda _p: r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+    )
+    tgt = target_from_file_path(r"C:\Users\me\Desktop\Google Chrome.lnk")
+    assert tgt.exe_path == r"C:\Users\me\Desktop\Google Chrome.lnk"
+    assert tgt.process_name == "chrome.exe"

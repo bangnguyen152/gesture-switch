@@ -42,7 +42,7 @@ def parse_hotkey(spec: str) -> tuple[int, int] | None:
             num = int(token[1:])
             if 1 <= num <= 12:
                 vk = 0x70 + (num - 1)
-    if vk is None:
+    if vk is None or mods == MOD_NOREPEAT:
         return None
     return mods, vk
 
@@ -153,7 +153,8 @@ class SystemTrayController(QSystemTrayIcon):
         quit_action.triggered.connect(self._on_quit)
         menu.addAction(quit_action)
 
-        self.setContextMenu(menu)
+        self._menu = menu
+        self.setContextMenu(self._menu)
         self.activated.connect(self._on_activated)
 
     def _on_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:

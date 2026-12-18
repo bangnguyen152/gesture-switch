@@ -20,23 +20,78 @@ def _fake_mp_result(handedness: str = "Right", x0: float = 0.25):
 
 
 def test_handedness_preserved_with_mirrored_x():
-    # Review Focus #1:
-    # 1) MediaPipe HandLandmarker run on a selfie-mirrored frame (our CameraWorker path)
-    #    outputs true anatomical handedness and already-mirrored X.
-    mirrored = convert_mediapipe_result(
-        _fake_mp_result("Right", 0.75), timestamp_ms=100, from_mirrored_frame=True
+    # Review Focus #1 (verified against mediapipe==1.4.0 HandLandmarker docstring):
+    # MediaPipe Tasks HandLandmarker returns subject's true Left/Right on UNMIRRORED frames
+    # and inverts Left/Right on horizontally mirrored frames.
+    # 1) Unmirrored RGB input (CameraWorker live path): "Right" at x=0.25 -> stays "Right", x mirrored to 0.75.
+    unmirrored = convert_mediapipe_result(
+        _fake_mp_result("Right", 0.25), timestamp_ms=100, from_mirrored_frame=False
     )
-    assert len(mirrored.hands) == 1
+    assert len(unmirrored.hands) == 1
+    assert unmirrored.hands[0].handedness == "Right"
+    assert abs(unmirrored.hands[0].landmarks[0].x - 0.75) < 1e-6
+
+    # 2) Mirrored frame input: MediaPipe inverts Left/Right, so "Left" -> true "Right", x stays 0.75.
+    mirrored = convert_mediapipe_result(
+        _fake_mp_result("Left", 0.75), timestamp_ms=100, from_mirrored_frame=True
+    )
     assert mirrored.hands[0].handedness == "Right"
     assert abs(mirrored.hands[0].landmarks[0].x - 0.75) < 1e-6
 
-    # 2) If fed an unmirrored raw webcam frame, MediaPipe swaps Left/Right and X is unmirrored;
-    #    from_mirrored_frame=False restores true anatomical "Right" and mirrors x -> 0.75.
-    unmirrored = convert_mediapipe_result(
-        _fake_mp_result("Left", 0.25), timestamp_ms=100, from_mirrored_frame=False
+
+def test_camera_worker_recovers_from_read_and_inference_exceptions(qtbot):
+    class RaisingCapture:
+        calls = 0
+
+        def __init__(self):
+            self.opened = True
+
+        def isOpened(self):
+            return self.opened
+
+        def set(self, *_args):
+            return True
+
+        def read(self):
+            RaisingCapture.calls += 1
+            if RaisingCapture.calls <= 5:
+                raise RuntimeError("DirectShow transient error")
+            return True, np.zeros((120, 160, 3), dtype=np.uint8)
+
+        def release(self):
+            self.opened = False
+
+    class FlakyLandmarker:
+        calls = 0
+
+        def detect_for_video(self, _rgb, _ts):
+            FlakyLandmarker.calls += 1
+            if FlakyLandmarker.calls == 1:
+                raise RuntimeError("Transient MediaPipe failure")
+            return _fake_mp_result("Right", 0.25)
+
+        def close(self):
+            pass
+
+    statuses: list[str] = []
+    frames = []
+    worker = CameraWorker(
+        camera_index=0,
+        capture_factory=lambda _idx: RaisingCapture(),
+        landmarker_factory=lambda: FlakyLandmarker(),
+        retry_interval_sec=0.05,
     )
-    assert unmirrored.hands[0].handedness == "Right"
-    assert abs(unmirrored.hands[0].landmarks[0].x - 0.75) < 1e-6
+    worker.status_changed.connect(lambda st, _m: statuses.append(st))
+    worker.hand_frame_ready.connect(lambda f: frames.append(f))
+    worker.start()
+    try:
+        qtbot.waitUntil(lambda: CameraStatus.RECONNECTING.value in statuses, timeout=2000)
+        qtbot.waitUntil(lambda: len(frames) >= 1, timeout=2000)
+        assert frames[0].hands[0].handedness == "Right"
+        assert abs(frames[0].hands[0].landmarks[0].x - 0.75) < 1e-6
+    finally:
+        worker.stop()
+        worker.wait(2000)
 
 
 def test_adaptive_fps_drops_to_6_after_2s_idle_and_ramps_to_25_on_hand_or_preview():

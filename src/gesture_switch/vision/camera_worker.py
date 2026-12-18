@@ -37,9 +37,13 @@ def compute_target_fps(
 def convert_mediapipe_result(
     mp_result: Any,
     timestamp_ms: int,
-    from_mirrored_frame: bool = True,
+    from_mirrored_frame: bool = False,
 ) -> HandFrame:
-    """Convert MediaPipe HandLandmarkerResult into mirrored HandFrame with true Left/Right."""
+    """Convert MediaPipe Tasks HandLandmarkerResult into mirrored HandFrame with true Left/Right.
+
+    Per mediapipe>=0.10.5 / 1.4.0 HandLandmarker docs, handedness corresponds to the
+    subject's anatomical hands on UNMIRRORED images, and is inverted on mirrored images.
+    """
     hands: list[DetectedHand] = []
     if mp_result is None or not getattr(mp_result, "hand_landmarks", None):
         return HandFrame(timestamp_ms=timestamp_ms, hands=[])
@@ -56,11 +60,12 @@ def convert_mediapipe_result(
             score = float(getattr(cat, "score", 1.0))
 
         if from_mirrored_frame:
-            label = "Left" if raw_label == "Left" else "Right"
+            # Horizontally mirrored input inverts MediaPipe's subject-handedness label
+            label = "Right" if raw_label == "Left" else "Left"
             lms = [Landmark(float(p.x), float(p.y), float(p.z)) for p in lm_list]
         else:
-            # Unmirrored webcam frame: MediaPipe assumes selfie-mirror so swap Left<->Right and mirror X
-            label = "Right" if raw_label == "Left" else "Left"
+            # Unmirrored webcam frame: keep subject's true Left/Right and mirror X for preview/direction
+            label = "Left" if raw_label == "Left" else "Right"
             lms = [Landmark(float(1.0 - p.x), float(p.y), float(p.z)) for p in lm_list]
 
         hands.append(DetectedHand(handedness=label, landmarks=lms, score=score))
@@ -234,7 +239,11 @@ class CameraWorker(QThread):
                     self._emit_status(CameraStatus.ACTIVE, "Đang lắng nghe cử chỉ tay")
 
                 loop_start = time.monotonic()
-                ok, raw_bgr = cap.read()
+                try:
+                    ok, raw_bgr = cap.read()
+                except Exception:
+                    ok, raw_bgr = False, None
+
                 if not ok or raw_bgr is None:
                     consecutive_failures += 1
                     if consecutive_failures >= 5:
@@ -250,21 +259,36 @@ class CameraWorker(QThread):
                         self._sleep_interruptible(0.02)
                     continue
 
-                consecutive_failures = 0
-                self._emit_status(CameraStatus.ACTIVE, "Đang lắng nghe cử chỉ tay")
-
-                # Selfie-mirror once: MediaPipe HandLandmarker expects mirrored input
-                # for true anatomical Left/Right and coordinates align directly with preview.
-                mirrored_bgr = cv2.flip(raw_bgr, 1)
-                rgb = cv2.cvtColor(mirrored_bgr, cv2.COLOR_BGR2RGB)
+                # Run MediaPipe on UNMIRRORED RGB so subject Left/Right is true anatomical handedness;
+                # convert_mediapipe_result mirrors X to match selfie preview & intuitive swipe direction.
+                rgb = cv2.cvtColor(raw_bgr, cv2.COLOR_BGR2RGB)
 
                 now_ms = int(time.monotonic() * 1000)
                 ts_ms = max(last_ts_ms + 1, now_ms)
                 last_ts_ms = ts_ms
 
-                mp_result = landmarker.detect_for_video(rgb, ts_ms)
+                try:
+                    mp_result = landmarker.detect_for_video(rgb, ts_ms)
+                except Exception:
+                    consecutive_failures += 1
+                    if consecutive_failures >= 5:
+                        self._release_cap(cap)
+                        cap = None
+                        consecutive_failures = 0
+                        self._emit_status(
+                            CameraStatus.RECONNECTING,
+                            "Lỗi tạm thời từ bộ nhận diện — đang kết nối lại camera...",
+                        )
+                        self._sleep_interruptible(self._retry_interval_sec)
+                    else:
+                        self._sleep_interruptible(0.03)
+                    continue
+
+                consecutive_failures = 0
+                self._emit_status(CameraStatus.ACTIVE, "Đang lắng nghe cử chỉ tay")
+
                 hand_frame = convert_mediapipe_result(
-                    mp_result, timestamp_ms=ts_ms, from_mirrored_frame=True
+                    mp_result, timestamp_ms=ts_ms, from_mirrored_frame=False
                 )
 
                 has_hand = bool(hand_frame.hands)
@@ -273,6 +297,7 @@ class CameraWorker(QThread):
 
                 self.hand_frame_ready.emit(hand_frame)
                 if preview:
+                    mirrored_bgr = cv2.flip(raw_bgr, 1)
                     self.preview_frame_ready.emit(mirrored_bgr, hand_frame)
 
                 target_fps = compute_target_fps(

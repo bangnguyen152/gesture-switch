@@ -30,6 +30,7 @@ from gesture_switch.gestures.pose_matcher import build_pose_template
 from gesture_switch.models import (
     AppBinding,
     AppTarget,
+    DetectedHand,
     HandFrame,
     HandMode,
     MotionTemplate,
@@ -37,6 +38,21 @@ from gesture_switch.models import (
     SwitchAction,
 )
 from gesture_switch.ui.preview_widget import CameraPreviewWidget
+from gesture_switch.windows.window_manager import target_from_file_path
+
+
+def _matching_hands_for_mode(
+    hand_frame: HandFrame, mode: HandMode
+) -> list[DetectedHand]:
+    if mode == HandMode.BOTH:
+        left = next((h for h in hand_frame.hands if h.handedness == "Left"), None)
+        right = next((h for h in hand_frame.hands if h.handedness == "Right"), None)
+        return [left, right] if left is not None and right is not None else []
+    if mode == HandMode.LEFT:
+        return [h for h in hand_frame.hands if h.handedness == "Left"]
+    if mode == HandMode.RIGHT:
+        return [h for h in hand_frame.hands if h.handedness == "Right"]
+    return list(hand_frame.hands)
 
 HAND_MODE_CHOICES = [
     ("1 tay bất kỳ (trái hoặc phải)", HandMode.EITHER),
@@ -250,10 +266,7 @@ class PoseRecorderDialog(QDialog):
         )
         if not file_path:
             return
-        p = Path(file_path)
-        self._set_target(
-            AppTarget(display_name=p.stem, exe_path=str(p), process_name=p.name)
-        )
+        self._set_target(target_from_file_path(file_path))
 
     def _set_target(self, target: AppTarget) -> None:
         self._selected_target = target
@@ -294,18 +307,7 @@ class PoseRecorderDialog(QDialog):
             return
 
         mode = HandMode(self._hand_mode_combo.currentData())
-        valid = False
-        if mode == HandMode.BOTH:
-            sides = {h.handedness for h in hand_frame.hands}
-            valid = "Left" in sides and "Right" in sides
-        elif mode == HandMode.LEFT:
-            valid = any(h.handedness == "Left" for h in hand_frame.hands)
-        elif mode == HandMode.RIGHT:
-            valid = any(h.handedness == "Right" for h in hand_frame.hands)
-        else:
-            valid = len(hand_frame.hands) >= 1
-
-        if not valid:
+        if not _matching_hands_for_mode(hand_frame, mode):
             return
 
         self._captured_frames.append(hand_frame)
@@ -518,10 +520,17 @@ class MotionRecorderDialog(QDialog):
         if self._phase != "capturing":
             return
 
-        if hand_frame.hands:
+        mode = HandMode(self._hand_mode_combo.currentData())
+        matched = _matching_hands_for_mode(hand_frame, mode)
+        if matched:
             self._current_clip.append(hand_frame)
-            cx, cy = palm_center(hand_frame.hands[0].landmarks)
-            self._trail.append((cx, cy))
+            if mode == HandMode.BOTH and len(matched) == 2:
+                lx, ly = palm_center(matched[0].landmarks)
+                rx, ry = palm_center(matched[1].landmarks)
+                self._trail.append((0.5 * (lx + rx), 0.5 * (ly + ry)))
+            else:
+                cx, cy = palm_center(matched[0].landmarks)
+                self._trail.append((cx, cy))
 
         if len(self._current_clip) >= self._capture_frames_target:
             self._demo_clips.append(list(self._current_clip))

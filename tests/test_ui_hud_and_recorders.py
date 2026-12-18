@@ -71,3 +71,42 @@ def test_pose_and_motion_recorders_pause_and_resume_live_triggers(qtbot):
     assert motion_events == [False]
     motion_dlg.reject()
     assert motion_events == [False, True]
+
+
+def test_motion_recorder_filters_frames_by_selected_hand_mode(qtbot):
+    import numpy as np
+    from gesture_switch.models import DetectedHand, HandFrame, HandMode
+    from tests.conftest import make_open_palm
+
+    dlg = MotionRecorderDialog(
+        action=SwitchAction.SWITCH_LEFT,
+        opposite_template=None,
+        on_live_trigger_pause=lambda _e: None,
+        initial_mode=HandMode.RIGHT,
+    )
+    qtbot.addWidget(dlg)
+    dlg._phase = "capturing"
+    blank = np.zeros((60, 80, 3), dtype=np.uint8)
+
+    # Feed LEFT hand frames while RIGHT mode is selected -> must be ignored!
+    dlg.on_camera_frame(blank, HandFrame(10, [DetectedHand("Left", make_open_palm())]))
+    assert len(dlg._current_clip) == 0
+
+    # Feed RIGHT hand frame -> captured!
+    dlg.on_camera_frame(blank, HandFrame(40, [DetectedHand("Right", make_open_palm())]))
+    assert len(dlg._current_clip) == 1
+
+
+def test_parse_hotkey_requires_modifier_and_tray_retains_menu(qtbot):
+    from gesture_switch.ui.tray_app import SystemTrayController, parse_hotkey
+
+    assert parse_hotkey("G") is None
+    assert parse_hotkey("Ctrl+Alt+G") is not None
+
+    tray = SystemTrayController(
+        on_open_settings=lambda: None,
+        on_toggle_pause=lambda: None,
+        on_toggle_autostart=lambda _b: None,
+        on_quit=lambda: None,
+    )
+    assert hasattr(tray, "_menu") and tray._menu is not None

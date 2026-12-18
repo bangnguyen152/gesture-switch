@@ -140,6 +140,7 @@ class GestureSwitchApp(QObject):
         self._camera.set_paused(self._paused)
         if self._paused:
             self._engine.set_live_trigger_enabled(False)
+            self._switcher.cancel()
             self._hud.hide()
         else:
             self._engine.set_live_trigger_enabled(self._active_recorder is None)
@@ -198,6 +199,8 @@ class GestureSwitchApp(QObject):
             )
 
     def _on_switcher_tick(self) -> None:
+        if self._paused:
+            return
         now_ms = int(time.monotonic() * 1000)
         state = self._switcher.tick(now_ms)
         if not state.active:

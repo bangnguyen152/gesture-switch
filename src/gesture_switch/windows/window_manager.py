@@ -31,6 +31,68 @@ EXCLUDED_CLASS_NAMES = frozenset(
 AUTOSTART_RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 AUTOSTART_VALUE_NAME = "GestureSwitch"
 
+# Explicit 64-bit safe Win32 ctypes bindings
+_user32 = ctypes.WinDLL("user32", use_last_error=True)
+_kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+try:
+    _dwmapi = ctypes.WinDLL("dwmapi", use_last_error=True)
+except OSError:
+    _dwmapi = None
+
+_kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+_kernel32.OpenProcess.restype = wintypes.HANDLE
+_kernel32.QueryFullProcessImageNameW.argtypes = [
+    wintypes.HANDLE,
+    wintypes.DWORD,
+    wintypes.LPWSTR,
+    ctypes.POINTER(wintypes.DWORD),
+]
+_kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+_kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+_kernel32.CloseHandle.restype = wintypes.BOOL
+_kernel32.GetCurrentThreadId.argtypes = []
+_kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+
+_user32.IsWindow.argtypes = [wintypes.HWND]
+_user32.IsWindow.restype = wintypes.BOOL
+_user32.IsWindowVisible.argtypes = [wintypes.HWND]
+_user32.IsWindowVisible.restype = wintypes.BOOL
+_user32.IsIconic.argtypes = [wintypes.HWND]
+_user32.IsIconic.restype = wintypes.BOOL
+_user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+_user32.GetWindowTextLengthW.restype = ctypes.c_int
+_user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+_user32.GetWindowTextW.restype = ctypes.c_int
+_user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+_user32.GetClassNameW.restype = ctypes.c_int
+_user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+_user32.GetWindowLongW.restype = wintypes.LONG
+_user32.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
+_user32.GetWindow.restype = wintypes.HWND
+_user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+_user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+_user32.GetForegroundWindow.argtypes = []
+_user32.GetForegroundWindow.restype = wintypes.HWND
+_user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+_user32.ShowWindow.restype = wintypes.BOOL
+_user32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
+_user32.AttachThreadInput.restype = wintypes.BOOL
+_user32.BringWindowToTop.argtypes = [wintypes.HWND]
+_user32.BringWindowToTop.restype = wintypes.BOOL
+_user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+_user32.SetForegroundWindow.restype = wintypes.BOOL
+_user32.keybd_event.argtypes = [wintypes.BYTE, wintypes.BYTE, wintypes.DWORD, ctypes.c_size_t]
+_user32.keybd_event.restype = None
+
+if _dwmapi is not None:
+    _dwmapi.DwmGetWindowAttribute.argtypes = [
+        wintypes.HWND,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+    ]
+    _dwmapi.DwmGetWindowAttribute.restype = ctypes.c_long
+
 
 @dataclass(slots=True)
 class WindowInfo:
@@ -69,26 +131,26 @@ def is_bindable_win32_app(win: WindowInfo, exclude_pid: int | None = None) -> bo
 
 
 def _query_process_exe(pid: int) -> tuple[str, str]:
-    kernel32 = ctypes.windll.kernel32
-    handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    handle = _kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
     if not handle:
         return "", ""
     try:
         buf = ctypes.create_unicode_buffer(1024)
         size = wintypes.DWORD(len(buf))
-        if kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+        if _kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
             exe_path = buf.value
             return exe_path, Path(exe_path).name
         return "", ""
     finally:
-        kernel32.CloseHandle(handle)
+        _kernel32.CloseHandle(handle)
 
 
 def _is_dwm_cloaked(hwnd: int) -> bool:
+    if _dwmapi is None:
+        return False
     try:
-        dwmapi = ctypes.windll.dwmapi
         cloaked = wintypes.DWORD(0)
-        hr = dwmapi.DwmGetWindowAttribute(
+        hr = _dwmapi.DwmGetWindowAttribute(
             wintypes.HWND(hwnd),
             wintypes.DWORD(DWMWA_CLOAKED),
             ctypes.byref(cloaked),
@@ -100,98 +162,134 @@ def _is_dwm_cloaked(hwnd: int) -> bool:
 
 
 def _enum_win32_windows() -> list[WindowInfo]:
-    user32 = ctypes.windll.user32
     results: list[WindowInfo] = []
 
     enum_proc_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
     def _callback(hwnd: int, _lparam: int) -> bool:
-        if not user32.IsWindowVisible(hwnd):
-            return True
-        length = user32.GetWindowTextLengthW(hwnd)
-        if length <= 0:
-            return True
+        try:
+            if not _user32.IsWindowVisible(hwnd):
+                return True
+            length = _user32.GetWindowTextLengthW(hwnd)
+            if length <= 0:
+                return True
 
-        title_buf = ctypes.create_unicode_buffer(length + 1)
-        user32.GetWindowTextW(hwnd, title_buf, length + 1)
-        title = title_buf.value.strip()
-        if not title:
-            return True
+            title_buf = ctypes.create_unicode_buffer(length + 1)
+            _user32.GetWindowTextW(hwnd, title_buf, length + 1)
+            title = title_buf.value.strip()
+            if not title:
+                return True
 
-        cls_buf = ctypes.create_unicode_buffer(256)
-        user32.GetClassNameW(hwnd, cls_buf, 256)
-        class_name = cls_buf.value
+            cls_buf = ctypes.create_unicode_buffer(256)
+            _user32.GetClassNameW(hwnd, cls_buf, 256)
+            class_name = cls_buf.value
 
-        ex_style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
-        is_tool = bool(ex_style & WS_EX_TOOLWINDOW) and not bool(ex_style & WS_EX_APPWINDOW)
-        has_owner = bool(user32.GetWindow(hwnd, GW_OWNER))
-        is_minimized = bool(user32.IsIconic(hwnd))
-        is_cloaked = _is_dwm_cloaked(hwnd)
+            ex_style = _user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+            is_tool = bool(ex_style & WS_EX_TOOLWINDOW) and not bool(ex_style & WS_EX_APPWINDOW)
+            has_owner = bool(_user32.GetWindow(hwnd, GW_OWNER))
+            is_minimized = bool(_user32.IsIconic(hwnd))
+            is_cloaked = _is_dwm_cloaked(hwnd)
 
-        pid = wintypes.DWORD(0)
-        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-        exe_path, process_name = _query_process_exe(pid.value)
+            pid = wintypes.DWORD(0)
+            _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            exe_path, process_name = _query_process_exe(pid.value)
 
-        results.append(
-            WindowInfo(
-                hwnd=int(hwnd),
-                title=title,
-                exe_path=exe_path,
-                process_name=process_name,
-                is_minimized=is_minimized,
-                is_cloaked=is_cloaked,
-                is_tool_window=is_tool,
-                has_owner=has_owner,
-                class_name=class_name,
-                pid=int(pid.value),
+            results.append(
+                WindowInfo(
+                    hwnd=int(hwnd),
+                    title=title,
+                    exe_path=exe_path,
+                    process_name=process_name,
+                    is_minimized=is_minimized,
+                    is_cloaked=is_cloaked,
+                    is_tool_window=is_tool,
+                    has_owner=has_owner,
+                    class_name=class_name,
+                    pid=int(pid.value),
+                )
             )
-        )
+        except Exception:
+            pass
         return True
 
-    user32.EnumWindows(enum_proc_type(_callback), 0)
+    _user32.EnumWindows(enum_proc_type(_callback), 0)
     return results
 
 
 def _focus_win32_window(hwnd: int, restore_minimized: bool = True) -> bool:
-    user32 = ctypes.windll.user32
-    kernel32 = ctypes.windll.kernel32
-
-    if not user32.IsWindow(hwnd):
+    if not _user32.IsWindow(hwnd):
         return False
 
-    if restore_minimized and user32.IsIconic(hwnd):
-        user32.ShowWindow(hwnd, SW_RESTORE)
+    if restore_minimized and _user32.IsIconic(hwnd):
+        _user32.ShowWindow(hwnd, SW_RESTORE)
 
-    fg_hwnd = user32.GetForegroundWindow()
+    fg_hwnd = _user32.GetForegroundWindow()
     if fg_hwnd == hwnd:
         return True
 
-    fg_tid = user32.GetWindowThreadProcessId(fg_hwnd, None) if fg_hwnd else 0
-    cur_tid = kernel32.GetCurrentThreadId()
-    target_tid = user32.GetWindowThreadProcessId(hwnd, None)
+    fg_tid = _user32.GetWindowThreadProcessId(fg_hwnd, None) if fg_hwnd else 0
+    cur_tid = _kernel32.GetCurrentThreadId()
+    target_tid = _user32.GetWindowThreadProcessId(hwnd, None)
 
     attached_fg = False
     attached_target = False
     try:
         if fg_tid and fg_tid != cur_tid:
-            attached_fg = bool(user32.AttachThreadInput(cur_tid, fg_tid, True))
+            attached_fg = bool(_user32.AttachThreadInput(cur_tid, fg_tid, True))
         if target_tid and target_tid != cur_tid and target_tid != fg_tid:
-            attached_target = bool(user32.AttachThreadInput(cur_tid, target_tid, True))
+            attached_target = bool(_user32.AttachThreadInput(cur_tid, target_tid, True))
 
-        user32.BringWindowToTop(hwnd)
-        ok = bool(user32.SetForegroundWindow(hwnd))
+        _user32.BringWindowToTop(hwnd)
+        ok = bool(_user32.SetForegroundWindow(hwnd))
         if not ok:
             # Brief synthetic Alt key nudge bypasses foreground lock timeout cleanly
-            user32.keybd_event(VK_MENU, 0, KEYEVENTF_EXTENDEDKEY, 0)
-            user32.keybd_event(VK_MENU, 0, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP, 0)
-            user32.BringWindowToTop(hwnd)
-            ok = bool(user32.SetForegroundWindow(hwnd))
+            _user32.keybd_event(VK_MENU, 0, KEYEVENTF_EXTENDEDKEY, 0)
+            _user32.keybd_event(VK_MENU, 0, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP, 0)
+            _user32.BringWindowToTop(hwnd)
+            ok = bool(_user32.SetForegroundWindow(hwnd))
         return ok
     finally:
         if attached_target:
-            user32.AttachThreadInput(cur_tid, target_tid, False)
+            _user32.AttachThreadInput(cur_tid, target_tid, False)
         if attached_fg:
-            user32.AttachThreadInput(cur_tid, fg_tid, False)
+            _user32.AttachThreadInput(cur_tid, fg_tid, False)
+
+
+def resolve_shortcut_target(lnk_path: str) -> str | None:
+    """Resolve a Windows .lnk shortcut to its target path, or None on failure."""
+    try:
+        import pythoncom
+        import win32com.client
+    except ImportError:
+        return None
+    com_init = False
+    try:
+        pythoncom.CoInitialize()
+        com_init = True
+        shell = win32com.client.Dispatch("WScript.Shell")
+        sc = shell.CreateShortCut(str(lnk_path))
+        target = str(sc.Targetpath or "").strip()
+        return target or None
+    except Exception:
+        return None
+    finally:
+        if com_init:
+            pythoncom.CoUninitialize()
+
+
+def target_from_file_path(file_path: str) -> AppTarget:
+    """Build AppTarget from a browsed .exe or .lnk, resolving .lnk process_name to its target .exe."""
+    p = Path(file_path)
+    process_name = p.name
+    if p.suffix.lower() == ".lnk":
+        resolved = resolve_shortcut_target(str(p))
+        if resolved and resolved.lower().endswith(".exe"):
+            process_name = Path(resolved).name
+    return AppTarget(
+        display_name=p.stem,
+        exe_path=str(p),
+        process_name=process_name,
+    )
 
 
 def _launch_win32_target(path: str) -> bool:

@@ -187,11 +187,10 @@ class PoseMatcher:
         hand: DetectedHand,
         bindings: Sequence[AppBinding],
     ) -> tuple[AppBinding | None, float]:
+        # All single-hand poses (EITHER/LEFT/RIGHT) are stored in canonical space while
+        # handedness filtering enforces LEFT/RIGHT constraints cleanly.
         canonical_vec = extract_hand_pose_vector(
             hand.landmarks, hand.handedness, mirror_to_canonical=True
-        )
-        raw_vec = extract_hand_pose_vector(
-            hand.landmarks, hand.handedness, mirror_to_canonical=False
         )
 
         scored: list[tuple[float, AppBinding]] = []
@@ -204,12 +203,7 @@ class PoseMatcher:
                 continue
             if b.pose.hand_mode == HandMode.RIGHT and hand.handedness != "Right":
                 continue
-            vec = (
-                canonical_vec
-                if b.pose.hand_mode == HandMode.EITHER
-                else raw_vec
-            )
-            score = pose_similarity(vec, b.pose.single_vec)
+            score = pose_similarity(canonical_vec, b.pose.single_vec)
             scored.append((score, b))
 
         return self._pick_best(scored)
@@ -365,7 +359,6 @@ def build_pose_template(
     else:
         vecs: list[np.ndarray] = []
         centers: list[tuple[float, float]] = []
-        mirror = hand_mode == HandMode.EITHER
 
         for frame in frames:
             by_side = _select_hands_by_side(frame.hands)
@@ -383,7 +376,7 @@ def build_pose_template(
                 extract_hand_pose_vector(
                     target_hand.landmarks,
                     target_hand.handedness,
-                    mirror_to_canonical=mirror,
+                    mirror_to_canonical=True,
                 )
             )
             centers.append(palm_center(target_hand.landmarks))

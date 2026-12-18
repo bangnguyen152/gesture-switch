@@ -124,7 +124,7 @@ class MotionMatcher:
             "Right": deque(maxlen=40),
         }
         self._cooldown_until_ms: int = 0
-        self._awaiting_velocity_reset: bool = False
+        self._locked_sides: set[str] = set()
         self._last_pos: dict[str, tuple[int, float, float]] = {}
 
     @property
@@ -151,7 +151,7 @@ class MotionMatcher:
         self._buffers["Right"].clear()
         self._last_pos.clear()
         self._cooldown_until_ms = 0
-        self._awaiting_velocity_reset = False
+        self._locked_sides.clear()
 
     def _instant_speed(self, side: str, ts: int, x: float, y: float) -> float:
         prev = self._last_pos.get(side)
@@ -166,7 +166,7 @@ class MotionMatcher:
         self,
         template: MotionTemplate,
         active_sides: Sequence[str],
-    ) -> tuple[float, float, float]:
+    ) -> tuple[float, float, float, set[str]]:
         if template.hand_mode == HandMode.BOTH:
             if (
                 "Left" not in active_sides
@@ -174,7 +174,7 @@ class MotionMatcher:
                 or template.left_track is None
                 or template.right_track is None
             ):
-                return 0.0, 0.0, 0.0
+                return 0.0, 0.0, 0.0, set()
             ls, lt, lp = _score_track(
                 list(self._buffers["Left"]), template.left_track, use_canonical=False
             )
@@ -182,11 +182,11 @@ class MotionMatcher:
                 list(self._buffers["Right"]), template.right_track, use_canonical=False
             )
             if ls <= 0.0 or rs <= 0.0:
-                return 0.0, 0.0, 0.0
-            return 0.5 * (ls + rs), min(lt, rt), min(lp, rp)
+                return 0.0, 0.0, 0.0, set()
+            return 0.5 * (ls + rs), min(lt, rt), min(lp, rp), {"Left", "Right"}
 
         if template.single_track is None:
-            return 0.0, 0.0, 0.0
+            return 0.0, 0.0, 0.0, set()
 
         sides_to_check: list[str] = []
         if template.hand_mode == HandMode.LEFT:
@@ -196,31 +196,55 @@ class MotionMatcher:
         else:
             sides_to_check = list(active_sides)
 
-        best = (0.0, 0.0, 0.0)
-        use_canonical = template.hand_mode == HandMode.EITHER
+        best = (0.0, 0.0, 0.0, set())
+        # All single-hand tracks (EITHER/LEFT/RIGHT) live in canonical feature space
+        # while sides_to_check enforces handedness filtering.
         for side in sides_to_check:
-            score = _score_track(
-                list(self._buffers[side]), template.single_track, use_canonical=use_canonical
+            c, t_sim, p_sim = _score_track(
+                list(self._buffers[side]), template.single_track, use_canonical=True
             )
-            if score[0] > best[0]:
-                best = score
+            if c > best[0]:
+                best = (c, t_sim, p_sim, {side})
         return best
 
     def process(self, frame: HandFrame) -> GestureEvent | None:
         ts = frame.timestamp_ms
         by_side = _select_hands_by_side(frame.hands)
 
-        max_speed = 0.0
+        speeds: dict[str, float] = {}
         for side in ("Left", "Right"):
             if side not in by_side:
                 self._buffers[side].clear()
                 self._last_pos.pop(side, None)
+                self._locked_sides.discard(side)
                 continue
             hand = by_side[side]
             cx, cy = palm_center(hand.landmarks)
-            spd = self._instant_speed(side, ts, cx, cy)
-            max_speed = max(max_speed, spd)
+            speeds[side] = self._instant_speed(side, ts, cx, cy)
 
+        # Gate 1: During cooldown, discard motion samples completely so return strokes
+        # cannot silently preload the sliding window before cooldown expires.
+        if ts < self._cooldown_until_ms:
+            self._buffers["Left"].clear()
+            self._buffers["Right"].clear()
+            return None
+
+        # Gate 2: Per-side velocity reset AFTER cooldown expires.
+        # Only the side(s) that triggered wait to slow down (< 0.25) or leave frame;
+        # an unrelated fidgeting second hand never blocks the swiping hand.
+        for side in list(self._locked_sides):
+            if side not in by_side or speeds.get(side, 0.0) < 0.25:
+                self._locked_sides.discard(side)
+                self._buffers[side].clear()
+            else:
+                self._buffers[side].clear()
+
+        unlocked_sides: list[str] = []
+        for side, hand in by_side.items():
+            if side in self._locked_sides:
+                continue
+            unlocked_sides.append(side)
+            cx, cy = palm_center(hand.landmarks)
             sample = _HandSample(
                 timestamp_ms=ts,
                 x=cx,
@@ -237,29 +261,16 @@ class MotionMatcher:
             while buf and (ts - buf[0].timestamp_ms) > self._window_ms:
                 buf.popleft()
 
-        # Anti-bounce-back lock: wait until cooldown passes AND hand slows down or leaves frame
-        if self._awaiting_velocity_reset:
-            if not by_side or max_speed < 0.25:
-                self._awaiting_velocity_reset = False
-                self._buffers["Left"].clear()
-                self._buffers["Right"].clear()
-            else:
-                return None
-
-        if ts < self._cooldown_until_ms:
+        if not unlocked_sides:
             return None
 
-        active_sides = list(by_side.keys())
-        if not active_sides:
-            return None
-
-        scored: list[tuple[float, float, float, MotionTemplate]] = []
+        scored: list[tuple[float, float, float, set[str], MotionTemplate]] = []
         for tpl in self._templates:
-            comb, t_sim, p_sim = self._evaluate_template(tpl, active_sides)
-            scored.append((comb, t_sim, p_sim, tpl))
+            comb, t_sim, p_sim, used_sides = self._evaluate_template(tpl, unlocked_sides)
+            scored.append((comb, t_sim, p_sim, used_sides, tpl))
 
         scored.sort(key=lambda item: item[0], reverse=True)
-        best_score, best_traj, best_posture, best_tpl = scored[0]
+        best_score, best_traj, best_posture, best_sides, best_tpl = scored[0]
 
         if best_score < self._score_threshold:
             return None
@@ -268,9 +279,9 @@ class MotionMatcher:
         if len(scored) >= 2 and (best_score - scored[1][0]) < 0.06:
             return None
 
-        # Trigger and arm anti-bounce-back
+        # Trigger and arm cooldown + per-side anti-bounce-back lock
         self._cooldown_until_ms = ts + self._cooldown_ms
-        self._awaiting_velocity_reset = True
+        self._locked_sides.update(best_sides)
         self._buffers["Left"].clear()
         self._buffers["Right"].clear()
         label = (
@@ -284,8 +295,8 @@ class MotionMatcher:
 def _extract_single_side_track(
     clip: Sequence[HandFrame],
     side_filter: HandMode,
+    use_canonical: bool = True,
 ) -> MotionTrack | None:
-    mirror = side_filter == HandMode.EITHER
     pts: list[tuple[float, float]] = []
     vecs: list[np.ndarray] = []
 
@@ -304,7 +315,7 @@ def _extract_single_side_track(
         pts.append(palm_center(hand.landmarks))
         vecs.append(
             extract_hand_pose_vector(
-                hand.landmarks, hand.handedness, mirror_to_canonical=mirror
+                hand.landmarks, hand.handedness, mirror_to_canonical=use_canonical
             )
         )
 
@@ -368,8 +379,8 @@ def build_motion_template(
         left_tracks: list[MotionTrack] = []
         right_tracks: list[MotionTrack] = []
         for clip in demo_clips:
-            lt = _extract_single_side_track(clip, HandMode.LEFT)
-            rt = _extract_single_side_track(clip, HandMode.RIGHT)
+            lt = _extract_single_side_track(clip, HandMode.LEFT, use_canonical=False)
+            rt = _extract_single_side_track(clip, HandMode.RIGHT, use_canonical=False)
             if lt is not None and rt is not None:
                 left_tracks.append(lt)
                 right_tracks.append(rt)

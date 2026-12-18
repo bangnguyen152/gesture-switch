@@ -41,6 +41,13 @@ class SwitcherSession:
     def set_boundary_mode(self, mode: BoundaryMode) -> None:
         self._boundary_mode = mode
 
+    def cancel(self) -> None:
+        """Immediately abort active switcher session and any armed deferred minimized restore."""
+        self._active = False
+        self._windows = []
+        self._selected_index = 0
+        self._pending_minimized_hwnd = None
+
     def _state(self, hit_boundary: bool = False) -> SwitcherViewState:
         return SwitcherViewState(
             active=self._active,

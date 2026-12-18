@@ -138,3 +138,16 @@ def test_pose_recorder_rejects_shaky_capture_and_warns_on_collision():
     assert ok_res.template is not None
     assert len(ok_res.collisions) == 1
     assert ok_res.collisions[0].existing_id == "existing_peace"
+
+
+def test_left_pose_and_either_pose_collision_is_exact():
+    # Important #7: Recording a LEFT-only pose identical to an existing EITHER pose
+    # must report near-1.0 similarity (not degraded by raw vs canonical mismatch).
+    left_frames = [
+        HandFrame(i * 50, [DetectedHand("Left", mirror_hand_x(make_peace_sign()))])
+        for i in range(15)
+    ]
+    existing = [_peace_binding("existing_either", mode=HandMode.EITHER)]
+    res = build_pose_template(left_frames, HandMode.LEFT, existing_bindings=existing)
+    assert res.stable is True and res.template is not None
+    assert res.collisions and res.collisions[0].similarity > 0.98

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import os
 from pathlib import Path
 import urllib.request
@@ -11,6 +12,7 @@ MODEL_URL = (
     "hand_landmarker/float16/1/hand_landmarker.task"
 )
 MIN_VALID_BYTES = 1_000_000
+DEFAULT_TIMEOUT_SEC = 30.0
 
 
 def default_model_path() -> Path:
@@ -20,19 +22,37 @@ def default_model_path() -> Path:
     return Path.home() / ".gesture_switch" / "models" / "hand_landmarker.task"
 
 
+def is_model_cached(path: Path | None = None) -> bool:
+    target = path or default_model_path()
+    return target.exists() and target.stat().st_size >= MIN_VALID_BYTES
+
+
 def ensure_hand_landmarker_model(
     path: Path | None = None,
     url: str = MODEL_URL,
+    timeout_sec: float = DEFAULT_TIMEOUT_SEC,
+    on_progress: Callable[[int, int], None] | None = None,
 ) -> Path:
-    """Return path to cached hand_landmarker.task, downloading once if missing."""
+    """Return path to cached hand_landmarker.task, streaming with timeout if missing."""
     target = path or default_model_path()
-    if target.exists() and target.stat().st_size >= MIN_VALID_BYTES:
+    if is_model_cached(target):
         return target
 
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp = target.with_suffix(".task.tmp")
     try:
-        urllib.request.urlretrieve(url, tmp)
+        with urllib.request.urlopen(url, timeout=timeout_sec) as resp:
+            total = int(resp.headers.get("Content-Length") or 0)
+            downloaded = 0
+            with open(tmp, "wb") as out:
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    out.write(chunk)
+                    downloaded += len(chunk)
+                    if on_progress is not None:
+                        on_progress(downloaded, total)
         if not tmp.exists() or tmp.stat().st_size < MIN_VALID_BYTES:
             raise RuntimeError("Downloaded hand_landmarker.task appears incomplete.")
         os.replace(tmp, target)
