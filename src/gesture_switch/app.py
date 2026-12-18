@@ -1,0 +1,332 @@
+"""Main application controller wiring Vision, GestureEngine, Win32, HUD, Studio, and Tray."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import time
+from typing import Any
+
+import numpy as np
+from PySide6.QtCore import QFileInfo, QObject, QTimer
+from PySide6.QtGui import QIcon
+from PySide6.QtWidgets import QApplication, QFileIconProvider
+
+from gesture_switch.gestures.engine import GestureEngine
+from gesture_switch.models import (
+    AppBinding,
+    AppConfig,
+    HandFrame,
+    SwitchAction,
+)
+from gesture_switch.storage.config_store import (
+    ConfigStore,
+    build_default_motion_template,
+)
+from gesture_switch.ui.hud_overlay import HudOverlay
+from gesture_switch.ui.recorder_dialogs import MotionRecorderDialog, PoseRecorderDialog
+from gesture_switch.ui.settings_window import SettingsWindow
+from gesture_switch.ui.tray_app import GlobalHotkeyFilter, SystemTrayController
+from gesture_switch.vision.camera_worker import CameraWorker
+from gesture_switch.windows.switcher_session import SwitcherSession
+from gesture_switch.windows.window_manager import WindowManager
+
+
+def _autostart_command() -> str:
+    project_root = Path(__file__).resolve().parents[2]
+    vbs = project_root / "run_silent.vbs"
+    if vbs.exists():
+        return f'wscript.exe "{vbs}"'
+    return f'"{project_root / "run.bat"}"'
+
+
+class GestureSwitchApp(QObject):
+    def __init__(
+        self,
+        config_store: ConfigStore | None = None,
+        window_manager: WindowManager | None = None,
+        camera_worker: Any | None = None,
+        enable_tray: bool = True,
+        enable_hotkey: bool = True,
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self._store = config_store or ConfigStore()
+        self._config = self._store.load()
+        self._wm = window_manager or WindowManager()
+        self._engine = GestureEngine(self._config)
+        self._switcher = SwitcherSession(
+            window_provider=self._wm.list_switchable_windows,
+            focus_fn=self._wm.focus_window,
+            boundary_mode=self._config.settings.boundary_mode,
+        )
+
+        self._camera = camera_worker or CameraWorker(
+            camera_index=self._config.settings.camera_index
+        )
+        self._hud = HudOverlay()
+        self._icon_provider = QFileIconProvider()
+        self._icon_cache: dict[str, QIcon] = {}
+        self._paused = False
+        self._last_status_text = ""
+        self._active_recorder: PoseRecorderDialog | MotionRecorderDialog | None = None
+
+        self._settings_window = SettingsWindow(
+            config=self._config,
+            on_config_changed=self._on_config_changed,
+            on_toggle_pause=self.toggle_pause,
+            on_visibility_changed=self._on_settings_visibility_changed,
+            on_record_motion=self._open_motion_recorder,
+            on_reset_motion=self._reset_motion_template,
+            on_add_binding=self._open_add_binding_dialog,
+            on_edit_binding=self._open_edit_binding_dialog,
+        )
+
+        self._tray: SystemTrayController | None = None
+        if enable_tray:
+            self._tray = SystemTrayController(
+                on_open_settings=self.show_settings,
+                on_toggle_pause=self.toggle_pause,
+                on_toggle_autostart=self._on_tray_toggle_autostart,
+                on_quit=self.quit_app,
+                autostart_checked=self._config.settings.start_with_windows,
+            )
+
+        self._hotkey_filter: GlobalHotkeyFilter | None = None
+        if enable_hotkey:
+            self._hotkey_filter = GlobalHotkeyFilter(on_triggered=self.toggle_pause)
+            app = QApplication.instance()
+            if app is not None:
+                app.installNativeEventFilter(self._hotkey_filter)
+            self._hotkey_filter.register(self._config.settings.pause_hotkey)
+
+        self._tick_timer = QTimer(self)
+        self._tick_timer.setInterval(100)
+        self._tick_timer.timeout.connect(self._on_switcher_tick)
+
+        self._camera.hand_frame_ready.connect(self._on_hand_frame)
+        self._camera.preview_frame_ready.connect(self._on_preview_frame)
+        self._camera.status_changed.connect(self._on_camera_status)
+
+    def start(self, show_settings: bool = False) -> None:
+        if self._tray is not None:
+            self._tray.show()
+        self._tick_timer.start()
+        self._camera.start()
+        if show_settings:
+            self.show_settings()
+
+    def show_settings(self) -> None:
+        self._settings_window.show()
+        self._settings_window.raise_()
+        self._settings_window.activateWindow()
+
+    def _get_exe_icon(self, exe_path: str) -> QIcon:
+        key = exe_path.lower().strip()
+        if not key:
+            return QIcon()
+        cached = self._icon_cache.get(key)
+        if cached is not None:
+            return cached
+        icon = self._icon_provider.icon(QFileInfo(exe_path)) if os.path.exists(exe_path) else QIcon()
+        self._icon_cache[key] = icon
+        return icon
+
+    def _on_settings_visibility_changed(self, visible: bool) -> None:
+        self._camera.set_preview_enabled(visible or self._active_recorder is not None)
+
+    def toggle_pause(self) -> None:
+        self._paused = not self._paused
+        self._camera.set_paused(self._paused)
+        if self._paused:
+            self._engine.set_live_trigger_enabled(False)
+            self._hud.hide()
+        else:
+            self._engine.set_live_trigger_enabled(self._active_recorder is None)
+
+    def _on_camera_status(self, status: str, message: str) -> None:
+        self._settings_window.set_camera_status(status, message)
+        if self._tray is not None:
+            self._tray.set_status(status, message)
+
+    def _on_hand_frame(self, frame: HandFrame) -> None:
+        if self._paused:
+            return
+        update = self._engine.process(frame)
+        self._last_status_text = update.status_text
+
+        if update.event is not None:
+            now_ms = int(time.monotonic() * 1000)
+            if update.event.kind == "switch_left":
+                state = self._switcher.step(SwitchAction.SWITCH_LEFT, now_ms)
+                if self._config.settings.show_hud:
+                    self._hud.show_switcher(state, self._get_exe_icon)
+            elif update.event.kind == "switch_right":
+                state = self._switcher.step(SwitchAction.SWITCH_RIGHT, now_ms)
+                if self._config.settings.show_hud:
+                    self._hud.show_switcher(state, self._get_exe_icon)
+            elif update.event.kind == "launch_app" and update.event.binding_id:
+                binding = next(
+                    (b for b in self._config.bindings if b.id == update.event.binding_id),
+                    None,
+                )
+                if binding is not None:
+                    self._hud.show_hold_progress(None)
+                    res = self._wm.focus_or_launch(binding.target)
+                    if self._config.settings.show_hud:
+                        verb = "Đang chuyển sang" if res == "focused" else "Đang mở"
+                        self._hud.show_action_toast(
+                            f"{verb} {binding.target.display_name}",
+                            icon=self._get_exe_icon(binding.target.exe_path),
+                        )
+            return
+
+        if self._config.settings.show_hud:
+            icon = (
+                self._get_exe_icon(update.hold_progress.exe_path)
+                if update.hold_progress is not None
+                else None
+            )
+            self._hud.show_hold_progress(update.hold_progress, icon=icon)
+
+    def _on_preview_frame(self, bgr: np.ndarray, hand_frame: HandFrame) -> None:
+        if self._active_recorder is not None:
+            self._active_recorder.on_camera_frame(bgr, hand_frame)
+        if self._settings_window.isVisible():
+            self._settings_window.update_camera_preview(
+                bgr, hand_frame, self._last_status_text
+            )
+
+    def _on_switcher_tick(self) -> None:
+        now_ms = int(time.monotonic() * 1000)
+        state = self._switcher.tick(now_ms)
+        if not state.active:
+            self._hud.show_switcher(state, self._get_exe_icon)
+
+    def _on_config_changed(self, config: AppConfig) -> None:
+        self._config = config
+        self._store.save(config)
+        self._engine.update_config(config)
+        self._switcher.set_boundary_mode(config.settings.boundary_mode)
+        self._camera.set_camera_index(config.settings.camera_index)
+
+        if self._hotkey_filter is not None:
+            self._hotkey_filter.register(config.settings.pause_hotkey)
+
+        try:
+            self._wm.set_autostart(
+                config.settings.start_with_windows, _autostart_command()
+            )
+        except OSError:
+            pass
+        if self._tray is not None:
+            self._tray.set_autostart_checked(config.settings.start_with_windows)
+
+    def _on_tray_toggle_autostart(self, checked: bool) -> None:
+        self._config.settings.start_with_windows = checked
+        self._settings_window.refresh_from_config(self._config)
+        self._on_config_changed(self._config)
+
+    def _set_live_from_recorder(self, enabled: bool) -> None:
+        if not self._paused:
+            self._engine.set_live_trigger_enabled(enabled)
+
+    def _open_motion_recorder(self, action: SwitchAction) -> None:
+        current = (
+            self._config.switch_left
+            if action == SwitchAction.SWITCH_LEFT
+            else self._config.switch_right
+        )
+        opposite = (
+            self._config.switch_right
+            if action == SwitchAction.SWITCH_LEFT
+            else self._config.switch_left
+        )
+        dlg = MotionRecorderDialog(
+            action=action,
+            opposite_template=opposite,
+            on_live_trigger_pause=self._set_live_from_recorder,
+            initial_mode=current.hand_mode,
+            parent=self._settings_window,
+        )
+        self._active_recorder = dlg
+        self._camera.set_preview_enabled(True)
+        try:
+            if dlg.exec():
+                tpl = dlg.result_template()
+                if tpl is not None:
+                    if action == SwitchAction.SWITCH_LEFT:
+                        self._config.switch_left = tpl
+                    else:
+                        self._config.switch_right = tpl
+                    self._settings_window.refresh_from_config(self._config)
+                    self._on_config_changed(self._config)
+        finally:
+            self._active_recorder = None
+            self._camera.set_preview_enabled(self._settings_window.isVisible())
+
+    def _reset_motion_template(self, action: SwitchAction) -> None:
+        tpl = build_default_motion_template(action)
+        if action == SwitchAction.SWITCH_LEFT:
+            self._config.switch_left = tpl
+        else:
+            self._config.switch_right = tpl
+        self._settings_window.refresh_from_config(self._config)
+        self._on_config_changed(self._config)
+
+    def _open_add_binding_dialog(self) -> None:
+        self._run_pose_dialog(initial=None)
+
+    def _open_edit_binding_dialog(self, binding: AppBinding) -> None:
+        self._run_pose_dialog(initial=binding)
+
+    def _run_pose_dialog(self, initial: AppBinding | None) -> None:
+        running = self._wm.list_bindable_running_apps()
+        start_menu = self._wm.list_start_menu_apps()
+        dlg = PoseRecorderDialog(
+            running_apps=running,
+            start_menu_apps=start_menu,
+            existing_bindings=self._config.bindings,
+            on_live_trigger_pause=self._set_live_from_recorder,
+            initial_binding=initial,
+            parent=self._settings_window,
+        )
+        self._active_recorder = dlg
+        self._camera.set_preview_enabled(True)
+        try:
+            if dlg.exec():
+                binding = dlg.result_binding()
+                if binding is not None:
+                    if initial is None:
+                        self._config.bindings.append(binding)
+                    else:
+                        self._config.bindings = [
+                            binding if b.id == initial.id else b
+                            for b in self._config.bindings
+                        ]
+                    self._settings_window.refresh_from_config(self._config)
+                    self._on_config_changed(self._config)
+        finally:
+            self._active_recorder = None
+            self._camera.set_preview_enabled(self._settings_window.isVisible())
+
+    def shutdown(self) -> None:
+        self._tick_timer.stop()
+        if self._hotkey_filter is not None:
+            self._hotkey_filter.unregister()
+            app = QApplication.instance()
+            if app is not None:
+                app.removeNativeEventFilter(self._hotkey_filter)
+        self._camera.stop()
+        self._camera.wait(2500)
+        self._hud.hide()
+        self._settings_window.allow_close()
+        self._settings_window.close()
+        if self._tray is not None:
+            self._tray.hide()
+
+    def quit_app(self) -> None:
+        self.shutdown()
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()

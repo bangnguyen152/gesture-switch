@@ -166,7 +166,7 @@ class PoseRecorderDialog(QDialog):
         left.addWidget(QLabel("3. Chế độ tay:"))
         self._hand_mode_combo = QComboBox()
         for label, mode in HAND_MODE_CHOICES:
-            self._hand_mode_combo.addItem(label, mode)
+            self._hand_mode_combo.addItem(label, mode.value)
         if initial:
             idx = next(
                 (i for i, (_, m) in enumerate(HAND_MODE_CHOICES) if m == initial.pose.hand_mode),
@@ -293,7 +293,7 @@ class PoseRecorderDialog(QDialog):
         if self._phase != "capturing":
             return
 
-        mode: HandMode = self._hand_mode_combo.currentData()
+        mode = HandMode(self._hand_mode_combo.currentData())
         valid = False
         if mode == HandMode.BOTH:
             sides = {h.handedness for h in hand_frame.hands}
@@ -316,7 +316,7 @@ class PoseRecorderDialog(QDialog):
     def _finish_capture(self) -> None:
         self._phase = "idle"
         self._record_btn.setEnabled(True)
-        mode: HandMode = self._hand_mode_combo.currentData()
+        mode = HandMode(self._hand_mode_combo.currentData())
         res = build_pose_template(self._captured_frames, mode, self._existing_bindings)
         if not res.stable or res.template is None:
             self._status_label.setText(res.error or "Ghi mẫu thất bại, hãy thử lại.")
@@ -417,7 +417,7 @@ class MotionRecorderDialog(QDialog):
         mode_row.addWidget(QLabel("Chế độ tay:"))
         self._hand_mode_combo = QComboBox()
         for label, mode in HAND_MODE_CHOICES:
-            self._hand_mode_combo.addItem(label, mode)
+            self._hand_mode_combo.addItem(label, mode.value)
         idx = next(
             (i for i, (_, m) in enumerate(HAND_MODE_CHOICES) if m == initial_mode), 0
         )
@@ -535,7 +535,7 @@ class MotionRecorderDialog(QDialog):
     def _finish_sequence(self) -> None:
         self._phase = "idle"
         self._record_btn.setEnabled(True)
-        mode: HandMode = self._hand_mode_combo.currentData()
+        mode = HandMode(self._hand_mode_combo.currentData())
         res = build_motion_template(
             self._action, mode, self._demo_clips, opposite_template=self._opposite
         )
