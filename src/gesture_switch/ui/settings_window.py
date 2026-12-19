@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from gesture_switch.gestures.preset_gestures import preset_display_label
 from gesture_switch.models import (
     AppBinding,
     AppConfig,
@@ -258,7 +259,7 @@ class SettingsWindow(QMainWindow):
         v.addWidget(info_label)
 
         btn_row = QHBoxLayout()
-        rec_btn = QPushButton("Ghi cử chỉ")
+        rec_btn = QPushButton("Chọn / Ghi cử chỉ")
         rec_btn.clicked.connect(lambda: self._on_record_switch_pose(action))
         clear_btn = QPushButton("Xóa cử chỉ")
         clear_btn.setProperty("secondary", True)
@@ -432,8 +433,11 @@ class SettingsWindow(QMainWindow):
     @staticmethod
     def _switch_summary(sp: SwitchPoseBinding) -> str:
         if sp.pose is None:
-            return "Chưa ghi cử chỉ — bấm 'Ghi cử chỉ' để giơ dáng tay muốn dùng."
-        return f"Đã ghi nhớ  •  Chế độ tay: {_hand_mode_label(sp.pose.hand_mode)}"
+            return "Chưa chọn cử chỉ — bấm 'Chọn / Ghi cử chỉ' để chọn nhanh trong 2 giây."
+        if sp.pose.preset is not None:
+            return f"Cử chỉ chuẩn: {preset_display_label(sp.pose.preset)}  •  {_hand_mode_label(sp.pose.hand_mode)}"
+        tag = "3D" if sp.pose.space == "world_3d" else "2D"
+        return f"Dáng tự ghi ({tag})  •  Chế độ tay: {_hand_mode_label(sp.pose.hand_mode)}"
 
     def _toggle_switch_enabled(self, action: SwitchAction, enabled: bool) -> None:
         if self._syncing_ui:
@@ -481,7 +485,11 @@ class SettingsWindow(QMainWindow):
         safe_name = html.escape(binding.name)
         safe_app = html.escape(binding.target.display_name)
         title = QLabel(f"<b>{safe_name}</b>  →  {safe_app}")
-        sub = QLabel(f"{_hand_mode_label(binding.pose.hand_mode)}  •  {binding.target.process_name}")
+        if binding.pose.preset is not None:
+            pose_tag = preset_display_label(binding.pose.preset)
+        else:
+            pose_tag = "🎯 Dáng 3D tự ghi" if binding.pose.space == "world_3d" else "🎯 Dáng 2D tự ghi"
+        sub = QLabel(f"{pose_tag}  •  {_hand_mode_label(binding.pose.hand_mode)}  •  {binding.target.process_name}")
         sub.setStyleSheet("color: #94a3b8; font-size: 9pt;")
         meta.addWidget(title)
         meta.addWidget(sub)

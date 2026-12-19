@@ -1,4 +1,4 @@
-"""Modal dialogs for recording 1-hand/2-hand static poses (App Launch & Switch Left/Right)."""
+"""Modal dialogs with 1-click 3D Preset Gesture picker (live highlighted) and custom 3D recorder."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
     QFileDialog,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -21,9 +22,18 @@ from PySide6.QtWidgets import (
     QPushButton,
     QTabWidget,
     QVBoxLayout,
+    QWidget,
 )
 
-from gesture_switch.gestures.pose_matcher import build_pose_template
+from gesture_switch.gestures.pose_matcher import (
+    build_pose_template,
+    compare_pose_templates,
+)
+from gesture_switch.gestures.preset_gestures import (
+    PRESET_META,
+    classify_preset_gesture,
+    preset_display_label,
+)
 from gesture_switch.models import (
     AppBinding,
     AppTarget,
@@ -31,6 +41,7 @@ from gesture_switch.models import (
     HandFrame,
     HandMode,
     PoseTemplate,
+    PresetGesture,
     SwitchAction,
     SwitchPoseBinding,
 )
@@ -67,7 +78,7 @@ QLineEdit, QComboBox, QListWidget {
     border-radius: 6px; padding: 6px;
 }
 QTabWidget::pane { border: 1px solid #2e3852; border-radius: 6px; background: #181d2c; }
-QTabBar::tab { background: #1c2233; color: #94a3b8; padding: 6px 12px; border-top-left-radius: 6px; border-top-right-radius: 6px; }
+QTabBar::tab { background: #1c2233; color: #94a3b8; padding: 7px 12px; border-top-left-radius: 6px; border-top-right-radius: 6px; font-weight: 600; }
 QTabBar::tab:selected { background: #26314a; color: #f8fafc; }
 QPushButton {
     background-color: #2563eb; color: #ffffff; border: none;
@@ -77,6 +88,17 @@ QPushButton:hover { background-color: #3b82f6; }
 QPushButton:disabled { background-color: #334155; color: #94a3b8; }
 QPushButton[secondary="true"] { background-color: #273045; color: #e2e8f0; }
 QPushButton[secondary="true"]:hover { background-color: #33415c; }
+QPushButton[presetTile="true"] {
+    background-color: #1c2336; color: #e2e8f0; border: 1.5px solid #2d3752;
+    border-radius: 9px; padding: 8px 10px; text-align: left; font-weight: 600;
+}
+QPushButton[presetTile="true"]:hover { background-color: #25304a; border-color: #3b82f6; }
+QPushButton[presetSelected="true"] {
+    background-color: #1e3a8a; color: #ffffff; border: 2px solid #38bdf8;
+}
+QPushButton[presetLive="true"] {
+    border: 2px solid #34d399; background-color: #13382e;
+}
 QProgressBar {
     background-color: #1c2233; border: 1px solid #2e3852; border-radius: 6px;
     text-align: center; color: #f8fafc; height: 18px;
@@ -85,8 +107,74 @@ QProgressBar::chunk { background-color: #34d399; border-radius: 5px; }
 """
 
 
+class PresetGridWidget(QWidget):
+    """2x5 clickable grid of 10 unmistakable 3D gestures with live webcam detection highlight."""
+
+    def __init__(
+        self,
+        on_selected: Callable[[PresetGesture], None],
+        initial_preset: PresetGesture | None = None,
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self._on_selected = on_selected
+        self._selected: PresetGesture | None = initial_preset
+        self._live_detected: PresetGesture | None = None
+        self._buttons: dict[PresetGesture, QPushButton] = {}
+
+        grid = QGridLayout(self)
+        grid.setContentsMargins(4, 4, 4, 4)
+        grid.setSpacing(7)
+
+        for idx, meta in enumerate(PRESET_META):
+            btn = QPushButton(f"{meta.emoji}  {meta.name}\n     {meta.hint}")
+            btn.setProperty("presetTile", True)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.clicked.connect(lambda _=False, p=meta.preset: self.select_preset(p))
+            self._buttons[meta.preset] = btn
+            grid.addWidget(btn, idx // 2, idx % 2)
+
+        self._refresh_styles()
+
+    @property
+    def selected_preset(self) -> PresetGesture | None:
+        return self._selected
+
+    def select_preset(self, preset: PresetGesture) -> None:
+        self._selected = preset
+        self._refresh_styles()
+        self._on_selected(preset)
+
+    def set_live_detected(self, preset: PresetGesture | None) -> None:
+        if preset == self._live_detected:
+            return
+        self._live_detected = preset
+        self._refresh_styles()
+
+    def _refresh_styles(self) -> None:
+        for preset, btn in self._buttons.items():
+            btn.setProperty("presetSelected", preset == self._selected)
+            btn.setProperty("presetLive", preset == self._live_detected and preset != self._selected)
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
+
+
+def _check_preset_collision(
+    candidate: PoseTemplate,
+    existing_bindings: Sequence[AppBinding],
+    extra_named_poses: Sequence[tuple[str, PoseTemplate | None]],
+) -> str | None:
+    for b in existing_bindings:
+        if compare_pose_templates(candidate, b.pose) >= 0.86:
+            return b.name
+    for label, pose in extra_named_poses:
+        if pose is not None and compare_pose_templates(candidate, pose) >= 0.86:
+            return label
+    return None
+
+
 class PoseRecorderDialog(QDialog):
-    """Record a 1-hand or 2-hand static pose and bind it to a classic Win32 app."""
+    """Assign a 1-click 3D preset gesture OR record a custom 3D pose for a Win32 app."""
 
     def __init__(
         self,
@@ -99,8 +187,8 @@ class PoseRecorderDialog(QDialog):
         parent=None,
     ) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Ghi nhớ cử chỉ mở ứng dụng")
-        self.setMinimumSize(780, 520)
+        self.setWindowTitle("Gán cử chỉ mở ứng dụng")
+        self.setMinimumSize(860, 560)
         self.setStyleSheet(DIALOG_DARK_QSS)
 
         self._existing_bindings = [
@@ -116,7 +204,12 @@ class PoseRecorderDialog(QDialog):
             initial_binding.target if initial_binding else None
         )
         self._recorded_pose: PoseTemplate | None = (
-            initial_binding.pose if initial_binding else None
+            initial_binding.pose
+            if (initial_binding and initial_binding.pose.preset is None)
+            else None
+        )
+        self._initial_preset: PresetGesture | None = (
+            initial_binding.pose.preset if initial_binding else None
         )
 
         self._phase: str = "idle"
@@ -138,6 +231,7 @@ class PoseRecorderDialog(QDialog):
         root = QHBoxLayout(self)
         root.setSpacing(14)
 
+        # Left column: App picker + Name + Hand Mode
         left = QVBoxLayout()
         left.addWidget(QLabel("1. Chọn ứng dụng Win32 (.exe / .lnk):"))
 
@@ -175,7 +269,7 @@ class PoseRecorderDialog(QDialog):
 
         left.addWidget(QLabel("2. Tên cử chỉ:"))
         self._name_edit = QLineEdit(initial.name if initial else "")
-        self._name_edit.setPlaceholderText("Ví dụ: Chữ V mở Chrome")
+        self._name_edit.setPlaceholderText("Ví dụ: Rock mở Chrome")
         left.addWidget(self._name_edit)
 
         left.addWidget(QLabel("3. Chế độ tay:"))
@@ -190,31 +284,64 @@ class PoseRecorderDialog(QDialog):
             self._hand_mode_combo.setCurrentIndex(idx)
         left.addWidget(self._hand_mode_combo)
 
-        root.addLayout(left, 1)
+        root.addLayout(left, 5)
 
+        # Right column: 2-tab gesture selector (1-Click Preset vs Custom 3D)
         right = QVBoxLayout()
-        right.addWidget(QLabel("4. Giơ dáng tay trước camera và giữ yên ~1.2 giây:"))
+        right.addWidget(QLabel("4. Chọn cử chỉ chuẩn (dễ nhận nhất) hoặc tự ghi dáng 3D:"))
+
+        self._mode_tabs = QTabWidget()
+
+        # Tab 0: 1-Click 3D Presets
+        preset_page = QWidget()
+        preset_layout = QVBoxLayout(preset_page)
+        preset_layout.setSpacing(6)
+        hint_lbl = QLabel("Giơ tay trước camera để xem ô sáng xanh trực tiếp, rồi bấm chọn 1 cử chỉ:")
+        hint_lbl.setStyleSheet("color: #94a3b8; font-size: 9pt;")
+        hint_lbl.setWordWrap(True)
+        preset_layout.addWidget(hint_lbl)
+
+        self._preset_grid = PresetGridWidget(
+            on_selected=self._on_preset_selected,
+            initial_preset=self._initial_preset,
+        )
+        preset_layout.addWidget(self._preset_grid, 1)
+
+        self._live_preset_label = QLabel("Camera đang thấy: —")
+        self._live_preset_label.setStyleSheet("color: #34d399; font-weight: 600;")
+        preset_layout.addWidget(self._live_preset_label)
+
+        self._mode_tabs.addTab(preset_page, "⚡ Cử chỉ chuẩn (Nhanh & Nhạy)")
+
+        # Tab 1: Custom 3D Pose Recorder
+        custom_page = QWidget()
+        custom_layout = QVBoxLayout(custom_page)
         self._preview = CameraPreviewWidget()
-        right.addWidget(self._preview, 1)
+        custom_layout.addWidget(self._preview, 1)
 
         self._progress = QProgressBar()
         self._progress.setRange(0, self._target_frames)
         self._progress.setValue(0)
-        right.addWidget(self._progress)
+        custom_layout.addWidget(self._progress)
 
         self._status_label = QLabel(
-            "Đã có mẫu cử chỉ — bạn có thể bấm Ghi lại để thay đổi."
+            "Đã có mẫu 3D riêng — bấm Ghi lại nếu muốn thay đổi."
             if self._recorded_pose
-            else "Bấm 'Bắt đầu ghi mẫu', giữ yên dáng tay bạn muốn."
+            else "Bấm 'Bắt đầu ghi mẫu 3D', giữ dáng tay (có thể xoay nhẹ cổ tay trái–phải)."
         )
         self._status_label.setWordWrap(True)
-        right.addWidget(self._status_label)
+        custom_layout.addWidget(self._status_label)
 
-        rec_row = QHBoxLayout()
-        self._record_btn = QPushButton("Bắt đầu ghi mẫu")
+        self._record_btn = QPushButton("Bắt đầu ghi mẫu 3D")
         self._record_btn.clicked.connect(self._start_recording)
-        rec_row.addWidget(self._record_btn)
-        right.addLayout(rec_row)
+        custom_layout.addWidget(self._record_btn)
+
+        self._mode_tabs.addTab(custom_page, "🎯 Tự ghi dáng 3D riêng")
+        if self._recorded_pose is not None and self._initial_preset is None:
+            self._mode_tabs.setCurrentIndex(1)
+        self._mode_tabs.currentChanged.connect(lambda _i: self._refresh_save_enabled())
+
+        right.addWidget(self._mode_tabs, 1)
 
         btn_row = QHBoxLayout()
         btn_row.addStretch(1)
@@ -222,13 +349,13 @@ class PoseRecorderDialog(QDialog):
         cancel_btn.setProperty("secondary", True)
         cancel_btn.clicked.connect(self.reject)
         self._save_btn = QPushButton("Lưu cử chỉ")
-        self._save_btn.setEnabled(self._recorded_pose is not None and self._selected_target is not None)
         self._save_btn.clicked.connect(self._on_save)
         btn_row.addWidget(cancel_btn)
         btn_row.addWidget(self._save_btn)
         right.addLayout(btn_row)
 
-        root.addLayout(right, 1)
+        root.addLayout(right, 6)
+        self._refresh_save_enabled()
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
@@ -275,9 +402,26 @@ class PoseRecorderDialog(QDialog):
             self._name_edit.setText(f"Mở {target.display_name}")
         self._refresh_save_enabled()
 
+    def _on_preset_selected(self, preset: PresetGesture) -> None:
+        if self._selected_target and not self._name_edit.text().strip():
+            self._name_edit.setText(f"{preset_display_label(preset)} → {self._selected_target.display_name}")
+        self._refresh_save_enabled()
+
+    def _active_pose(self) -> PoseTemplate | None:
+        if self._mode_tabs.currentIndex() == 0:
+            p = self._preset_grid.selected_preset
+            if p is None:
+                return None
+            return PoseTemplate(
+                hand_mode=HandMode(self._hand_mode_combo.currentData()),
+                space="world_3d",
+                preset=p,
+            )
+        return self._recorded_pose
+
     def _refresh_save_enabled(self) -> None:
         self._save_btn.setEnabled(
-            self._recorded_pose is not None and self._selected_target is not None
+            self._active_pose() is not None and self._selected_target is not None
         )
 
     def _start_recording(self) -> None:
@@ -296,15 +440,30 @@ class PoseRecorderDialog(QDialog):
         else:
             self._timer.stop()
             self._phase = "capturing"
-            self._status_label.setText("Đang ghi mẫu — hãy giữ yên dáng tay!")
+            self._status_label.setText("Đang ghi mẫu 3D — giữ dáng tay ổn định!")
 
     def on_camera_frame(self, rgb: np.ndarray, hand_frame: HandFrame) -> None:
         self._preview.update_frame(rgb, hand_frame, status_text=self._status_label.text())
-        if self._phase != "capturing":
-            return
 
+        # Live preset feedback on Tab 0
         mode = HandMode(self._hand_mode_combo.currentData())
-        if not _matching_hands_for_mode(hand_frame, mode):
+        matched_hands = _matching_hands_for_mode(hand_frame, mode)
+        detected: PresetGesture | None = None
+        if mode == HandMode.BOTH and len(matched_hands) == 2:
+            p_l, _ = classify_preset_gesture(matched_hands[0])
+            p_r, _ = classify_preset_gesture(matched_hands[1])
+            detected = p_l if (p_l is not None and p_l == p_r) else None
+        elif matched_hands:
+            detected, _ = classify_preset_gesture(matched_hands[0])
+
+        self._preset_grid.set_live_detected(detected)
+        self._live_preset_label.setText(
+            f"Camera đang thấy: {preset_display_label(detected)}"
+            if detected is not None
+            else "Camera đang thấy: —"
+        )
+
+        if self._phase != "capturing" or not matched_hands:
             return
 
         self._captured_frames.append(hand_frame)
@@ -341,18 +500,36 @@ class PoseRecorderDialog(QDialog):
                 return
 
         self._recorded_pose = res.template
-        self._status_label.setText("Đã ghi nhớ dáng tay thành công! Bấm 'Lưu cử chỉ' để hoàn tất.")
+        self._status_label.setText("Đã ghi nhớ dáng tay 3D thành công! Bấm 'Lưu cử chỉ' để hoàn tất.")
         self._refresh_save_enabled()
 
     def _on_save(self) -> None:
-        if self._selected_target is None or self._recorded_pose is None:
+        pose = self._active_pose()
+        if self._selected_target is None or pose is None:
             return
+        if pose.preset is not None:
+            conflict = _check_preset_collision(
+                pose, self._existing_bindings, self._extra_named_poses
+            )
+            if conflict is not None:
+                answer = QMessageBox.warning(
+                    self,
+                    "Trùng cử chỉ chuẩn",
+                    f"Cử chỉ {preset_display_label(pose.preset)} (cùng chế độ tay) đã được gán cho '{conflict}'.\n\n"
+                    "Bạn có muốn đổi sang tay khác (Trái/Phải) hoặc chọn cử chỉ khác không?\n"
+                    "(Bấm Yes để vẫn lưu trùng)",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No,
+                )
+                if answer != QMessageBox.StandardButton.Yes:
+                    return
         self.accept()
 
     def result_binding(self) -> AppBinding | None:
         if self.result() != QDialog.DialogCode.Accepted:
             return None
-        if self._selected_target is None or self._recorded_pose is None:
+        pose = self._active_pose()
+        if self._selected_target is None or pose is None:
             return None
         name = self._name_edit.text().strip() or f"Mở {self._selected_target.display_name}"
         bid = self._initial_binding.id if self._initial_binding else uuid.uuid4().hex[:10]
@@ -362,12 +539,12 @@ class PoseRecorderDialog(QDialog):
             name=name,
             enabled=enabled,
             target=self._selected_target,
-            pose=self._recorded_pose,
+            pose=pose,
         )
 
 
 class SwitchPoseRecorderDialog(QDialog):
-    """Record a relaxed 1-hand or 2-hand static pose for Switch Left / Switch Right."""
+    """Choose a 1-click 3D preset OR record a custom 3D pose for Switch Left / Switch Right."""
 
     def __init__(
         self,
@@ -384,8 +561,8 @@ class SwitchPoseRecorderDialog(QDialog):
             if action == SwitchAction.SWITCH_LEFT
             else "Sang app bên phải (→)"
         )
-        self.setWindowTitle(f"Ghi cử chỉ chuyển app — {title_action}")
-        self.setMinimumSize(540, 470)
+        self.setWindowTitle(f"Cử chỉ chuyển app — {title_action}")
+        self.setMinimumSize(580, 520)
         self.setStyleSheet(DIALOG_DARK_QSS)
 
         self._action = action
@@ -394,7 +571,12 @@ class SwitchPoseRecorderDialog(QDialog):
         self._on_live_trigger_pause = on_live_trigger_pause
         self._paused_live = False
         self._recorded_pose: PoseTemplate | None = (
-            initial_pose.pose if initial_pose else None
+            initial_pose.pose
+            if (initial_pose and initial_pose.pose and initial_pose.pose.preset is None)
+            else None
+        )
+        self._initial_preset: PresetGesture | None = (
+            initial_pose.pose.preset if (initial_pose and initial_pose.pose) else None
         )
 
         self._phase: str = "idle"
@@ -405,10 +587,13 @@ class SwitchPoseRecorderDialog(QDialog):
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._on_countdown_tick)
 
+        default_mode = (
+            HandMode.LEFT if action == SwitchAction.SWITCH_LEFT else HandMode.RIGHT
+        )
         initial_mode = (
             initial_pose.pose.hand_mode
             if initial_pose and initial_pose.pose
-            else HandMode.EITHER
+            else default_mode
         )
         self._build_ui(title_action, initial_mode)
 
@@ -418,7 +603,7 @@ class SwitchPoseRecorderDialog(QDialog):
 
         layout.addWidget(
             QLabel(
-                f"Cử chỉ tĩnh cho hành động: <b>{title_action}</b> — chỉ cần giơ & giữ nhẹ tay, không cần gạt!"
+                f"Cử chỉ cho: <b>{title_action}</b> — chọn cử chỉ chuẩn nhận tức thì hoặc tự ghi dáng 3D."
             )
         )
 
@@ -434,35 +619,74 @@ class SwitchPoseRecorderDialog(QDialog):
         mode_row.addWidget(self._hand_mode_combo, 1)
         layout.addLayout(mode_row)
 
+        self._mode_tabs = QTabWidget()
+
+        # Tab 0: 1-click presets
+        preset_page = QWidget()
+        p_layout = QVBoxLayout(preset_page)
+        self._preset_grid = PresetGridWidget(
+            on_selected=lambda _p: self._refresh_save_enabled(),
+            initial_preset=self._initial_preset,
+        )
+        p_layout.addWidget(self._preset_grid, 1)
+        self._live_preset_label = QLabel("Camera đang thấy: —")
+        self._live_preset_label.setStyleSheet("color: #34d399; font-weight: 600;")
+        p_layout.addWidget(self._live_preset_label)
+        self._mode_tabs.addTab(preset_page, "⚡ Cử chỉ chuẩn (Nhanh & Nhạy)")
+
+        # Tab 1: Custom 3D
+        custom_page = QWidget()
+        c_layout = QVBoxLayout(custom_page)
         self._preview = CameraPreviewWidget()
-        layout.addWidget(self._preview, 1)
+        c_layout.addWidget(self._preview, 1)
 
         self._progress = QProgressBar()
         self._progress.setRange(0, self._target_frames)
         self._progress.setValue(0)
-        layout.addWidget(self._progress)
+        c_layout.addWidget(self._progress)
 
         self._status_label = QLabel(
-            "Bấm 'Bắt đầu ghi cử chỉ' rồi giữ yên dáng tay bạn thích trong ~1.2 giây."
+            "Bấm 'Bắt đầu ghi cử chỉ 3D' rồi giữ yên dáng tay bạn thích trong ~1.2 giây."
         )
         self._status_label.setWordWrap(True)
-        layout.addWidget(self._status_label)
+        c_layout.addWidget(self._status_label)
+
+        self._record_btn = QPushButton("Bắt đầu ghi cử chỉ 3D")
+        self._record_btn.clicked.connect(self._start_recording)
+        c_layout.addWidget(self._record_btn)
+        self._mode_tabs.addTab(custom_page, "🎯 Tự ghi dáng 3D riêng")
+
+        if self._recorded_pose is not None and self._initial_preset is None:
+            self._mode_tabs.setCurrentIndex(1)
+        self._mode_tabs.currentChanged.connect(lambda _i: self._refresh_save_enabled())
+        layout.addWidget(self._mode_tabs, 1)
 
         row = QHBoxLayout()
-        self._record_btn = QPushButton("Bắt đầu ghi cử chỉ")
-        self._record_btn.clicked.connect(self._start_recording)
-        row.addWidget(self._record_btn)
         row.addStretch(1)
-
         cancel_btn = QPushButton("Hủy")
         cancel_btn.setProperty("secondary", True)
         cancel_btn.clicked.connect(self.reject)
         self._save_btn = QPushButton("Lưu cử chỉ")
-        self._save_btn.setEnabled(self._recorded_pose is not None)
-        self._save_btn.clicked.connect(self.accept)
+        self._save_btn.clicked.connect(self._on_save)
         row.addWidget(cancel_btn)
         row.addWidget(self._save_btn)
         layout.addLayout(row)
+        self._refresh_save_enabled()
+
+    def _active_pose(self) -> PoseTemplate | None:
+        if self._mode_tabs.currentIndex() == 0:
+            p = self._preset_grid.selected_preset
+            if p is None:
+                return None
+            return PoseTemplate(
+                hand_mode=HandMode(self._hand_mode_combo.currentData()),
+                space="world_3d",
+                preset=p,
+            )
+        return self._recorded_pose
+
+    def _refresh_save_enabled(self) -> None:
+        self._save_btn.setEnabled(self._active_pose() is not None)
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
@@ -500,15 +724,29 @@ class SwitchPoseRecorderDialog(QDialog):
         else:
             self._timer.stop()
             self._phase = "capturing"
-            self._status_label.setText("Đang ghi mẫu — hãy giữ yên dáng tay!")
+            self._status_label.setText("Đang ghi mẫu 3D — giữ yên dáng tay!")
 
     def on_camera_frame(self, rgb: np.ndarray, hand_frame: HandFrame) -> None:
         self._preview.update_frame(rgb, hand_frame, status_text=self._status_label.text())
-        if self._phase != "capturing":
-            return
 
         mode = HandMode(self._hand_mode_combo.currentData())
-        if not _matching_hands_for_mode(hand_frame, mode):
+        matched_hands = _matching_hands_for_mode(hand_frame, mode)
+        detected: PresetGesture | None = None
+        if mode == HandMode.BOTH and len(matched_hands) == 2:
+            p_l, _ = classify_preset_gesture(matched_hands[0])
+            p_r, _ = classify_preset_gesture(matched_hands[1])
+            detected = p_l if (p_l is not None and p_l == p_r) else None
+        elif matched_hands:
+            detected, _ = classify_preset_gesture(matched_hands[0])
+
+        self._preset_grid.set_live_detected(detected)
+        self._live_preset_label.setText(
+            f"Camera đang thấy: {preset_display_label(detected)}"
+            if detected is not None
+            else "Camera đang thấy: —"
+        )
+
+        if self._phase != "capturing" or not matched_hands:
             return
 
         self._captured_frames.append(hand_frame)
@@ -545,14 +783,36 @@ class SwitchPoseRecorderDialog(QDialog):
                 return
 
         self._recorded_pose = res.template
-        self._save_btn.setEnabled(True)
-        self._status_label.setText("Đã ghi cử chỉ thành công! Bấm 'Lưu cử chỉ' để áp dụng.")
+        self._status_label.setText("Đã ghi cử chỉ 3D thành công! Bấm 'Lưu cử chỉ' để áp dụng.")
+        self._refresh_save_enabled()
+
+    def _on_save(self) -> None:
+        pose = self._active_pose()
+        if pose is None:
+            return
+        if pose.preset is not None:
+            conflict = _check_preset_collision(
+                pose, self._existing_bindings, self._extra_named_poses
+            )
+            if conflict is not None:
+                answer = QMessageBox.warning(
+                    self,
+                    "Trùng cử chỉ chuẩn",
+                    f"Cử chỉ {preset_display_label(pose.preset)} (cùng chế độ tay) đã được gán cho '{conflict}'.\n\n"
+                    "Bạn có muốn vẫn lưu trùng không?",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No,
+                )
+                if answer != QMessageBox.StandardButton.Yes:
+                    return
+        self.accept()
 
     def result_switch_binding(self) -> SwitchPoseBinding | None:
-        if self.result() != QDialog.DialogCode.Accepted or self._recorded_pose is None:
+        pose = self._active_pose()
+        if self.result() != QDialog.DialogCode.Accepted or pose is None:
             return None
         return SwitchPoseBinding(
             action=self._action,
             enabled=True,
-            pose=self._recorded_pose,
+            pose=pose,
         )

@@ -82,8 +82,8 @@ def test_camera_runs_steady_fps_downscales_inference_and_coalesces_preview(qtbot
     worker.start()
     try:
         qtbot.waitUntil(lambda: len(seen_shapes) >= 2 and preview_signals >= 1, timeout=2000)
-        # MediaPipe receives downscaled lightweight RGB (width <= 360) instead of raw 640x360
-        assert seen_shapes[0][1] <= 360
+        # MediaPipe receives downscaled lightweight RGB (width <= 480) instead of raw 640x360
+        assert seen_shapes[0][1] <= 480
         # Coalesced single-slot buffer returns latest preview and empties slot
         item = worker.take_latest_preview()
         assert item is not None

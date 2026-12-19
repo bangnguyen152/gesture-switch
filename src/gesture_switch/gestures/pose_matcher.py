@@ -15,6 +15,7 @@ from gesture_switch.gestures.features import (
     palm_center,
     pose_similarity,
 )
+from gesture_switch.gestures.preset_gestures import classify_preset_gesture
 from gesture_switch.models import (
     AppBinding,
     DetectedHand,
@@ -23,6 +24,7 @@ from gesture_switch.models import (
     HandMode,
     HoldProgress,
     PoseTemplate,
+    PresetGesture,
     SwitchAction,
     SwitchPoseBinding,
 )
@@ -80,6 +82,10 @@ def _vec_rel_similarity(a: Sequence[float] | None, b: Sequence[float] | None) ->
 def compare_pose_templates(a: PoseTemplate, b: PoseTemplate) -> float:
     if not hand_modes_overlap(a.hand_mode, b.hand_mode):
         return 0.0
+    if a.preset is not None or b.preset is not None:
+        if a.preset is not None and b.preset is not None:
+            return 1.0 if a.preset == b.preset else 0.0
+        return 0.0
     if a.hand_mode == HandMode.BOTH and b.hand_mode == HandMode.BOTH:
         if (
             a.left_vec is None
@@ -95,6 +101,32 @@ def compare_pose_templates(a: PoseTemplate, b: PoseTemplate) -> float:
     if a.single_vec is None or b.single_vec is None:
         return 0.0
     return pose_similarity(a.single_vec, b.single_vec)
+
+
+def _select_diverse_prototypes(vecs: list[np.ndarray], max_k: int = 4) -> list[list[float]]:
+    """Farthest-point sampling to retain up to K distinct angles from a recording clip."""
+    if not vecs:
+        return []
+    arr = np.stack(vecs, axis=0)
+    mean_v = np.mean(arr, axis=0)
+    if len(vecs) <= 2:
+        return [mean_v.astype(float).tolist()]
+
+    chosen = [mean_v]
+    # Add up to (max_k - 1) most distinct frames so wrist tilts recorded during capture are preserved
+    for _ in range(min(max_k - 1, len(vecs) - 1)):
+        best_idx = -1
+        best_min_dist = -1.0
+        for idx, v in enumerate(arr):
+            min_d = min(float(np.linalg.norm(v - c)) for c in chosen)
+            if min_d > best_min_dist:
+                best_min_dist = min_d
+                best_idx = idx
+        if best_idx >= 0 and best_min_dist > 0.12:
+            chosen.append(arr[best_idx])
+        else:
+            break
+    return [c.astype(float).tolist() for c in chosen]
 
 
 def _landmarks_for_space(
@@ -260,10 +292,16 @@ class PoseMatcher:
     ) -> tuple[_PoseEntry | None, float, tuple[str, float] | None]:
         vec_cache: dict[str, tuple[np.ndarray, np.ndarray]] = {}
         rel_vec = extract_relative_wrist_vector(left_hand, right_hand)
+        preset_l, conf_l = classify_preset_gesture(left_hand)
+        preset_r, conf_r = classify_preset_gesture(right_hand)
 
         scored: list[tuple[float, _PoseEntry]] = []
         for entry in self._entries:
             if entry.pose.hand_mode != HandMode.BOTH:
+                continue
+            if entry.pose.preset is not None:
+                if preset_l == entry.pose.preset and preset_r == entry.pose.preset:
+                    scored.append((min(conf_l, conf_r), entry))
                 continue
             if entry.pose.left_vec is None or entry.pose.right_vec is None:
                 continue
@@ -291,13 +329,21 @@ class PoseMatcher:
         hand: DetectedHand,
     ) -> tuple[_PoseEntry | None, float, tuple[str, float] | None]:
         vec_cache: dict[str, np.ndarray] = {}
+        detected_preset, preset_conf = classify_preset_gesture(hand)
+
         scored: list[tuple[float, _PoseEntry]] = []
         for entry in self._entries:
-            if entry.pose.hand_mode == HandMode.BOTH or entry.pose.single_vec is None:
+            if entry.pose.hand_mode == HandMode.BOTH:
                 continue
             if entry.pose.hand_mode == HandMode.LEFT and hand.handedness != "Left":
                 continue
             if entry.pose.hand_mode == HandMode.RIGHT and hand.handedness != "Right":
+                continue
+            if entry.pose.preset is not None:
+                if detected_preset == entry.pose.preset:
+                    scored.append((preset_conf, entry))
+                continue
+            if entry.pose.single_vec is None and not entry.pose.prototypes:
                 continue
             space = entry.pose.space
             if space not in vec_cache:
@@ -306,7 +352,13 @@ class PoseMatcher:
                     hand.handedness,
                     mirror_to_canonical=True,
                 )
-            scored.append((pose_similarity(vec_cache[space], entry.pose.single_vec), entry))
+            cur_vec = vec_cache[space]
+            if entry.pose.prototypes:
+                sim = max(pose_similarity(cur_vec, proto) for proto in entry.pose.prototypes)
+            else:
+                assert entry.pose.single_vec is not None
+                sim = pose_similarity(cur_vec, entry.pose.single_vec)
+            scored.append((sim, entry))
 
         picked, score = self._pick_best(scored)
         top = (scored[0][1].name, scored[0][0]) if scored else None
@@ -567,6 +619,7 @@ def build_pose_template(
             )
 
         space = "world_3d" if world_hits == len(vecs) else "screen_2d"
+        protos = _select_diverse_prototypes(vecs, max_k=4)
         template = PoseTemplate(
             hand_mode=hand_mode,
             left_vec=None,
@@ -574,6 +627,8 @@ def build_pose_template(
             single_vec=np.mean(np.stack(vecs), axis=0).astype(float).tolist(),
             rel_wrist_vec=None,
             space=space,
+            preset=None,
+            prototypes=protos if len(protos) > 1 else None,
         )
 
     collisions: list[CollisionWarning] = []

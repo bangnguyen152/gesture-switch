@@ -19,6 +19,7 @@ from gesture_switch.models import (
     HandMode,
     HudEffectStyle,
     PoseTemplate,
+    PresetGesture,
     SwitchAction,
     SwitchPoseBinding,
 )
@@ -57,6 +58,8 @@ def _serialize_pose(pose: PoseTemplate | None) -> dict[str, Any] | None:
         "single_vec": pose.single_vec,
         "rel_wrist_vec": pose.rel_wrist_vec,
         "space": pose.space,
+        "preset": pose.preset.value if pose.preset is not None else None,
+        "prototypes": pose.prototypes,
     }
 
 
@@ -65,6 +68,14 @@ def _deserialize_pose(pose: dict[str, Any] | None) -> PoseTemplate | None:
         return None
     raw_space = pose.get("space", "screen_2d")
     space = "world_3d" if raw_space == "world_3d" else "screen_2d"
+    raw_preset = pose.get("preset")
+    preset = PresetGesture(raw_preset) if raw_preset else None
+    raw_protos = pose.get("prototypes")
+    prototypes = (
+        [[float(v) for v in vec] for vec in raw_protos]
+        if isinstance(raw_protos, list)
+        else None
+    )
     return PoseTemplate(
         hand_mode=HandMode(pose["hand_mode"]),
         left_vec=[float(v) for v in pose["left_vec"]] if pose.get("left_vec") is not None else None,
@@ -72,6 +83,8 @@ def _deserialize_pose(pose: dict[str, Any] | None) -> PoseTemplate | None:
         single_vec=[float(v) for v in pose["single_vec"]] if pose.get("single_vec") is not None else None,
         rel_wrist_vec=[float(v) for v in pose["rel_wrist_vec"]] if pose.get("rel_wrist_vec") is not None else None,
         space=space,
+        preset=preset,
+        prototypes=prototypes,
     )
 
 

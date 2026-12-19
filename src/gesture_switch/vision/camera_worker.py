@@ -17,8 +17,19 @@ from gesture_switch.models import DetectedHand, HandFrame, Landmark
 from gesture_switch.vision.model_downloader import ensure_hand_landmarker_model
 
 STEADY_TARGET_FPS = 24.0
-INFERENCE_MAX_WIDTH = 320
+INFERENCE_MAX_WIDTH = 480
 PREVIEW_MAX_WIDTH = 480
+_LOW_LIGHT_GAMMA_LUT = np.array(
+    [min(255, int(round(((i / 255.0) ** 0.65) * 255.0))) for i in range(256)],
+    dtype=np.uint8,
+)
+
+
+def _boost_low_light_if_dark(bgr: np.ndarray) -> np.ndarray:
+    """Fast LUT gamma lift only when the room is dim (mean luma < 75)."""
+    if float(bgr[::4, ::4].mean()) < 75.0:
+        return cv2.LUT(bgr, _LOW_LIGHT_GAMMA_LUT)
+    return bgr
 
 
 @dataclass(slots=True)
@@ -385,8 +396,9 @@ class CameraWorker(QThread):
                         self._sleep_interruptible(0.015)
                     continue
 
-                # Downscale to 320px wide for fast MediaPipe inference on UNMIRRORED RGB
+                # Downscale to 480px wide + auto low-light lift for sharp MediaPipe 3D tracking
                 small_bgr = _downscale_if_wider(raw_bgr, INFERENCE_MAX_WIDTH)
+                small_bgr = _boost_low_light_if_dark(small_bgr)
                 rgb_small = np.ascontiguousarray(cv2.cvtColor(small_bgr, cv2.COLOR_BGR2RGB))
 
                 now_ms = int(time.monotonic() * 1000)

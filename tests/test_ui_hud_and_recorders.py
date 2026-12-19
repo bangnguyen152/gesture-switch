@@ -67,3 +67,35 @@ def test_parse_hotkey_requires_modifier_and_tray_retains_menu(qtbot):
         on_quit=lambda: None,
     )
     assert hasattr(tray, "_menu") and tray._menu is not None
+
+
+def test_pose_and_switch_dialogs_save_1_click_preset_without_recording(qtbot):
+    from gesture_switch.models import PresetGesture
+
+    pose_dlg = PoseRecorderDialog(
+        running_apps=[AppTarget("Chrome", r"C:\chrome.exe", "chrome.exe")],
+        start_menu_apps=[],
+        existing_bindings=[],
+        on_live_trigger_pause=lambda _e: None,
+    )
+    qtbot.addWidget(pose_dlg)
+    pose_dlg._set_target(AppTarget("Chrome", r"C:\chrome.exe", "chrome.exe"))
+    pose_dlg._preset_grid.select_preset(PresetGesture.ROCK_ON)
+    assert pose_dlg._save_btn.isEnabled() is True
+    pose_dlg.accept()
+    binding = pose_dlg.result_binding()
+    assert binding is not None and binding.pose.preset == PresetGesture.ROCK_ON
+
+    sw_dlg = SwitchPoseRecorderDialog(
+        action=SwitchAction.SWITCH_LEFT,
+        existing_bindings=[],
+        extra_named_poses=[],
+        on_live_trigger_pause=lambda _e: None,
+    )
+    qtbot.addWidget(sw_dlg)
+    sw_dlg._preset_grid.select_preset(PresetGesture.THUMBS_UP)
+    assert sw_dlg._save_btn.isEnabled() is True
+    sw_dlg.accept()
+    sw_binding = sw_dlg.result_switch_binding()
+    assert sw_binding is not None and sw_binding.pose is not None
+    assert sw_binding.pose.preset == PresetGesture.THUMBS_UP

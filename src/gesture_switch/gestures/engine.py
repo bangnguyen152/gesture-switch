@@ -5,6 +5,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from gesture_switch.gestures.pose_matcher import PoseMatcher
+from gesture_switch.gestures.preset_gestures import (
+    classify_preset_gesture,
+    preset_display_label,
+)
 from gesture_switch.gestures.smoother import HandLandmarkSmoother
 from gesture_switch.models import AppConfig, GestureEvent, HandFrame, HoldProgress
 
@@ -85,4 +89,10 @@ class GestureEngine:
             return EngineUpdate(
                 status_text=f"{sides} ({tag})  •  Gần nhất: {name} ({int(round(score * 100))}%)"
             )
+        for hand in smooth_frame.hands:
+            preset, _ = classify_preset_gesture(hand)
+            if preset is not None:
+                return EngineUpdate(
+                    status_text=f"{sides} ({tag})  •  Dáng tay: {preset_display_label(preset)}"
+                )
         return EngineUpdate(status_text=f"Đang theo dõi: {sides} ({tag})")

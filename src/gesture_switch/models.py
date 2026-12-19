@@ -31,6 +31,19 @@ class HudEffectStyle(str, Enum):
     MINIMAL_GLASS = "minimal_glass"
 
 
+class PresetGesture(str, Enum):
+    POINTING_UP = "pointing_up"
+    PEACE = "peace"
+    THREE_FINGERS = "three_fingers"
+    FOUR_FINGERS = "four_fingers"
+    OPEN_PALM = "open_palm"
+    FIST = "fist"
+    THUMBS_UP = "thumbs_up"
+    OK_SIGN = "ok_sign"
+    ROCK_ON = "rock_on"
+    SHAKA = "shaka"
+
+
 @dataclass(slots=True)
 class Landmark:
     x: float
@@ -69,6 +82,8 @@ class PoseTemplate:
     single_vec: list[float] | None = None
     rel_wrist_vec: list[float] | None = None
     space: Literal["world_3d", "screen_2d"] = "screen_2d"
+    preset: PresetGesture | None = None
+    prototypes: list[list[float]] | None = None
 
 
 @dataclass(slots=True)
