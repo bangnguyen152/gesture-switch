@@ -184,6 +184,7 @@ class PoseRecorderDialog(QDialog):
         on_live_trigger_pause: Callable[[bool], None],
         initial_binding: AppBinding | None = None,
         extra_named_poses: Sequence[tuple[str, PoseTemplate | None]] = (),
+        browser_profiles: list[AppTarget] | None = None,
         parent=None,
     ) -> None:
         super().__init__(parent)
@@ -220,12 +221,18 @@ class PoseRecorderDialog(QDialog):
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._on_countdown_tick)
 
-        self._build_ui(running_apps, start_menu_apps, initial_binding)
+        self._build_ui(
+            running_apps,
+            start_menu_apps,
+            list(browser_profiles or []),
+            initial_binding,
+        )
 
     def _build_ui(
         self,
         running_apps: list[AppTarget],
         start_menu_apps: list[AppTarget],
+        browser_profiles: list[AppTarget],
         initial: AppBinding | None,
     ) -> None:
         root = QHBoxLayout(self)
@@ -233,7 +240,7 @@ class PoseRecorderDialog(QDialog):
 
         # Left column: App picker + Name + Hand Mode
         left = QVBoxLayout()
-        left.addWidget(QLabel("1. Chọn ứng dụng Win32 (.exe / .lnk):"))
+        left.addWidget(QLabel("1. Chọn ứng dụng hoặc Profile trình duyệt:"))
 
         tabs = QTabWidget()
         self._running_list = QListWidget()
@@ -243,6 +250,20 @@ class PoseRecorderDialog(QDialog):
             self._running_list.addItem(item)
         self._running_list.itemClicked.connect(self._on_app_item_clicked)
         tabs.addTab(self._running_list, "Đang mở")
+
+        self._profiles_list = QListWidget()
+        if browser_profiles:
+            for prof in browser_profiles:
+                suffix = f" ({prof.profile_dir})" if prof.profile_dir else ""
+                item = QListWidgetItem(f"🌐 {prof.display_name}{suffix}")
+                item.setData(Qt.ItemDataRole.UserRole, prof)
+                self._profiles_list.addItem(item)
+        else:
+            empty_item = QListWidgetItem("Không tìm thấy profile Chrome / Edge / Brave / Cốc Cốc / Firefox")
+            empty_item.setFlags(Qt.ItemFlag.NoItemFlags)
+            self._profiles_list.addItem(empty_item)
+        self._profiles_list.itemClicked.connect(self._on_app_item_clicked)
+        tabs.addTab(self._profiles_list, "🌐 Profile trình duyệt")
 
         self._start_list = QListWidget()
         for app in start_menu_apps:
@@ -395,8 +416,9 @@ class PoseRecorderDialog(QDialog):
 
     def _set_target(self, target: AppTarget) -> None:
         self._selected_target = target
+        extra = f"  [Profile: {target.profile_name}]" if target.profile_name else ""
         self._selected_app_label.setText(
-            f"Đã chọn: {target.display_name} ({target.exe_path})"
+            f"Đã chọn: {target.display_name}{extra}\n{target.exe_path}"
         )
         if not self._name_edit.text().strip():
             self._name_edit.setText(f"Mở {target.display_name}")

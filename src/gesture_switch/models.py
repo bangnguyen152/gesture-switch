@@ -72,6 +72,9 @@ class AppTarget:
     display_name: str
     exe_path: str
     process_name: str
+    launch_args: list[str] = field(default_factory=list)
+    profile_name: str = ""
+    profile_dir: str = ""
 
 
 @dataclass(slots=True)

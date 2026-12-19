@@ -99,3 +99,32 @@ def test_pose_and_switch_dialogs_save_1_click_preset_without_recording(qtbot):
     sw_binding = sw_dlg.result_switch_binding()
     assert sw_binding is not None and sw_binding.pose is not None
     assert sw_binding.pose.preset == PresetGesture.THUMBS_UP
+
+
+def test_pose_dialog_populates_and_selects_browser_profile(qtbot):
+    from gesture_switch.models import PresetGesture
+
+    prof = AppTarget(
+        display_name="Google Chrome — Work",
+        exe_path=r"C:\Chrome\chrome.exe",
+        process_name="chrome.exe",
+        launch_args=["--profile-directory=Profile 1"],
+        profile_name="Work",
+        profile_dir="Profile 1",
+    )
+    dlg = PoseRecorderDialog(
+        running_apps=[],
+        start_menu_apps=[],
+        browser_profiles=[prof],
+        existing_bindings=[],
+        on_live_trigger_pause=lambda _e: None,
+    )
+    qtbot.addWidget(dlg)
+    assert dlg._profiles_list.count() == 1
+    dlg._on_app_item_clicked(dlg._profiles_list.item(0))
+    dlg._preset_grid.select_preset(PresetGesture.OK_SIGN)
+    dlg.accept()
+    binding = dlg.result_binding()
+    assert binding is not None
+    assert binding.target.profile_dir == "Profile 1"
+    assert binding.target.launch_args == ["--profile-directory=Profile 1"]

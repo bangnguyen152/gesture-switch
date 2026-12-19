@@ -341,10 +341,12 @@ class GestureSwitchApp(QObject):
             self.toggle_pause()
 
         running = self._wm.list_bindable_running_apps()
+        browser_profiles = self._wm.list_browser_profiles()
         start_menu = self._wm.list_start_menu_apps()
         dlg = PoseRecorderDialog(
             running_apps=running,
             start_menu_apps=start_menu,
+            browser_profiles=browser_profiles,
             existing_bindings=self._config.bindings,
             on_live_trigger_pause=self._set_live_from_recorder,
             initial_binding=initial,

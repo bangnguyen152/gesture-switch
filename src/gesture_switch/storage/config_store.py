@@ -116,6 +116,9 @@ def _serialize_binding(binding: AppBinding) -> dict[str, Any]:
             "display_name": binding.target.display_name,
             "exe_path": binding.target.exe_path,
             "process_name": binding.target.process_name,
+            "launch_args": list(binding.target.launch_args),
+            "profile_name": binding.target.profile_name,
+            "profile_dir": binding.target.profile_dir,
         },
         "pose": _serialize_pose(binding.pose),
     }
@@ -126,6 +129,7 @@ def _deserialize_binding(data: dict[str, Any]) -> AppBinding:
     pose = _deserialize_pose(data["pose"])
     if pose is None:
         raise ValueError("Binding missing valid pose template")
+    raw_args = tgt.get("launch_args", [])
     return AppBinding(
         id=str(data["id"]),
         name=str(data["name"]),
@@ -134,6 +138,9 @@ def _deserialize_binding(data: dict[str, Any]) -> AppBinding:
             display_name=str(tgt["display_name"]),
             exe_path=str(tgt["exe_path"]),
             process_name=str(tgt["process_name"]),
+            launch_args=[str(a) for a in raw_args] if isinstance(raw_args, list) else [],
+            profile_name=str(tgt.get("profile_name", "")),
+            profile_dir=str(tgt.get("profile_dir", "")),
         ),
         pose=pose,
     )

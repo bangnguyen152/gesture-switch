@@ -489,7 +489,10 @@ class SettingsWindow(QMainWindow):
             pose_tag = preset_display_label(binding.pose.preset)
         else:
             pose_tag = "🎯 Dáng 3D tự ghi" if binding.pose.space == "world_3d" else "🎯 Dáng 2D tự ghi"
-        sub = QLabel(f"{pose_tag}  •  {_hand_mode_label(binding.pose.hand_mode)}  •  {binding.target.process_name}")
+        prof_part = f"  •  🌐 Profile: {binding.target.profile_name}" if binding.target.profile_name else ""
+        sub = QLabel(
+            f"{pose_tag}  •  {_hand_mode_label(binding.pose.hand_mode)}{prof_part}  •  {binding.target.process_name}"
+        )
         sub.setStyleSheet("color: #94a3b8; font-size: 9pt;")
         meta.addWidget(title)
         meta.addWidget(sub)

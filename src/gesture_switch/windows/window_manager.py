@@ -6,13 +6,19 @@ from collections.abc import Callable
 import ctypes
 from ctypes import wintypes
 from dataclasses import dataclass
+import inspect
 import os
 from pathlib import Path
 import subprocess
-from typing import Literal
+from typing import Any, Literal
 import winreg
 
 from gesture_switch.models import AppTarget
+from gesture_switch.windows.browser_profiles import (
+    discover_all_browser_profiles,
+    match_aumid_for_profile,
+    match_title_for_profile,
+)
 
 GW_OWNER = 4
 GWL_EXSTYLE = -20
@@ -106,6 +112,7 @@ class WindowInfo:
     has_owner: bool = False
     class_name: str = ""
     pid: int = 0
+    app_user_model_id: str = ""
 
 
 def is_switchable_window(win: WindowInfo, exclude_pid: int | None = None) -> bool:
@@ -292,16 +299,29 @@ def target_from_file_path(file_path: str) -> AppTarget:
     )
 
 
-def _launch_win32_target(path: str) -> bool:
+def _get_window_aumid(hwnd: int) -> str:
+    """Query Win32 per-HWND System.AppUserModel.ID (distinguishes Chromium browser profiles)."""
+    try:
+        from win32com.propsys import propsys, pscon
+
+        store = propsys.SHGetPropertyStoreForWindow(hwnd, propsys.IID_IPropertyStore)
+        val = store.GetValue(pscon.PKEY_AppUserModel_ID).GetValue()
+        return str(val or "").strip()
+    except Exception:
+        return ""
+
+
+def _launch_win32_target(path: str, args: list[str] | None = None) -> bool:
     target = Path(path)
     if not path.strip():
         return False
+    extra = list(args or [])
     try:
-        if target.suffix.lower() == ".lnk":
+        if target.suffix.lower() == ".lnk" and not extra:
             os.startfile(str(target))
         else:
             subprocess.Popen(
-                [str(target)],
+                [str(target), *extra],
                 cwd=str(target.parent) if target.parent.exists() else None,
                 close_fds=True,
             )
@@ -365,12 +385,30 @@ class WindowManager:
         own_pid: int | None = None,
         _window_lister: Callable[[], list[WindowInfo]] | None = None,
         _focus_impl: Callable[[int, bool], bool] | None = None,
-        _launch_impl: Callable[[str], bool] | None = None,
+        _launch_impl: Callable[..., bool] | None = None,
+        _aumid_impl: Callable[[int], str] | None = None,
     ) -> None:
         self._own_pid = os.getpid() if own_pid is None else own_pid
         self._window_lister = _window_lister or _enum_win32_windows
         self._focus_impl = _focus_impl or _focus_win32_window
         self._launch_impl = _launch_impl or _launch_win32_target
+        self._aumid_impl = _aumid_impl or _get_window_aumid
+
+    def list_browser_profiles(self) -> list[AppTarget]:
+        return discover_all_browser_profiles()
+
+    def _invoke_launcher(self, path: str, args: list[str]) -> bool:
+        try:
+            params = inspect.signature(self._launch_impl).parameters
+            accepts_args = (
+                len(params) >= 2
+                or any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params.values())
+            )
+        except (TypeError, ValueError):
+            accepts_args = True
+        if accepts_args:
+            return bool(self._launch_impl(path, args))
+        return bool(self._launch_impl(path))
 
     def list_switchable_windows(self) -> list[WindowInfo]:
         return [
@@ -407,20 +445,48 @@ class WindowManager:
         target_exe = target.exe_path.lower().strip()
         target_proc = target.process_name.lower().strip()
 
-        # Priority 1: exact exe_path match (highest Z-order comes first from EnumWindows)
+        matching_windows = [
+            w
+            for w in windows
+            if (target_exe and w.exe_path.lower() == target_exe)
+            or (target_proc and w.process_name.lower() == target_proc)
+        ]
+
+        # Browser-profile aware 3-tier matching: never focus a DIFFERENT profile of the same browser!
+        is_profile_target = bool(target.profile_dir or target.profile_name)
+        if is_profile_target:
+            # Tier 1: Exact per-HWND AppUserModelID match (Chromium profiles)
+            if target.profile_dir:
+                for w in matching_windows:
+                    aumid = w.app_user_model_id or self._aumid_impl(w.hwnd)
+                    if aumid and match_aumid_for_profile(aumid, target.profile_dir):
+                        self._focus_impl(w.hwnd, True)
+                        return "focused"
+
+            # Tier 2: Window title profile-name fallback (Edge, Firefox, named windows)
+            if target.profile_name:
+                for w in matching_windows:
+                    if match_title_for_profile(w.title, target.profile_name):
+                        self._focus_impl(w.hwnd, True)
+                        return "focused"
+
+            # Tier 3: Target profile is not open yet -> launch with its exact profile arguments
+            if self._invoke_launcher(target.exe_path, target.launch_args):
+                return "launched"
+            return "failed"
+
+        # Classic Win32 app matching: exact exe_path first, then process_name
         for w in windows:
             if target_exe and w.exe_path.lower() == target_exe:
                 self._focus_impl(w.hwnd, True)
                 return "focused"
 
-        # Priority 2: process_name match
         for w in windows:
             if target_proc and w.process_name.lower() == target_proc:
                 self._focus_impl(w.hwnd, True)
                 return "focused"
 
-        # Not running -> launch
-        if self._launch_impl(target.exe_path):
+        if self._invoke_launcher(target.exe_path, target.launch_args):
             return "launched"
         return "failed"
 
