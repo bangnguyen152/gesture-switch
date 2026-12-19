@@ -272,8 +272,8 @@ class SettingsWindow(QMainWindow):
         action_row.addWidget(reboot_btn)
         left_layout.addLayout(action_row)
 
-        tip = QLabel("Đóng cửa sổ sẽ thu gọn xuống khay hệ thống (0% GPU nền). Phím tắt bật/tắt cam: Ctrl+Alt+G.")
-        tip.setStyleSheet("color: #64748b; font-size: 8.5pt;")
+        tip = QLabel("Đóng cửa sổ → thu gọn khay hệ thống (0% GPU)  •  Phím tắt: Ctrl+Alt+G")
+        tip.setStyleSheet("color: #64748b; font-size: 8.5pt; padding-top: 2px;")
         tip.setWordWrap(True)
         left_layout.addWidget(tip)
 

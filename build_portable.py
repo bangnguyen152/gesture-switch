@@ -64,9 +64,25 @@ def prepare_model_for_bundle() -> Path | None:
     return None
 
 
+def _pick_dist_dir() -> Path:
+    default_dir = ROOT / "dist"
+    target = default_dir / "GestureSwitch"
+    if target.exists():
+        # Probe if a running GestureSwitch.exe is holding DLLs locked
+        probe = target / "_internal" / "cv2" / "cv2.pyd"
+        if probe.exists():
+            try:
+                with open(probe, "r+b"):
+                    pass
+            except OSError:
+                return ROOT / "dist-portable"
+    return default_dir
+
+
 def main() -> int:
     icon = generate_app_icon(ICON_PATH)
     model = prepare_model_for_bundle()
+    dist_dir = _pick_dist_dir()
 
     entry = ROOT / "src" / "gesture_switch" / "main.py"
     cmd = [
@@ -74,7 +90,8 @@ def main() -> int:
         "-m",
         "PyInstaller",
         "--noconfirm",
-        "--clean",
+        "--distpath",
+        str(dist_dir),
         "--onedir",
         "--windowed",
         "--name",
@@ -115,8 +132,6 @@ def main() -> int:
         "--exclude-module",
         "PySide6.QtQml",
         "--exclude-module",
-        "matplotlib",
-        "--exclude-module",
         "tkinter",
         "--exclude-module",
         "pytest",
@@ -133,7 +148,7 @@ def main() -> int:
     if res.returncode != 0:
         return res.returncode
 
-    out_exe = ROOT / "dist" / "GestureSwitch" / "GestureSwitch.exe"
+    out_exe = dist_dir / "GestureSwitch" / "GestureSwitch.exe"
     print(f"[build] SUCCESS -> {out_exe}")
     return 0
 
