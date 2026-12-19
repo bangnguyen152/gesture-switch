@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from enum import Enum
 import threading
 import time
@@ -18,6 +19,31 @@ from gesture_switch.vision.model_downloader import ensure_hand_landmarker_model
 STEADY_TARGET_FPS = 24.0
 INFERENCE_MAX_WIDTH = 320
 PREVIEW_MAX_WIDTH = 480
+
+
+@dataclass(slots=True)
+class CameraDevice:
+    index: int
+    name: str
+
+
+def list_available_cameras(min_fallback_count: int = 3) -> list[CameraDevice]:
+    """List Windows cameras with real human-readable names via QtMultimedia (instant, non-blocking)."""
+    devices: list[CameraDevice] = []
+    try:
+        from PySide6.QtMultimedia import QMediaDevices
+
+        for idx, dev in enumerate(QMediaDevices.videoInputs()):
+            desc = (dev.description() or "").strip() or f"Camera {idx}"
+            devices.append(CameraDevice(index=idx, name=desc))
+    except Exception:
+        pass
+
+    if not devices:
+        for idx in range(max(1, min_fallback_count)):
+            label = f"Camera {idx} (Mặc định)" if idx == 0 else f"Camera {idx}"
+            devices.append(CameraDevice(index=idx, name=label))
+    return devices
 
 
 class CameraStatus(str, Enum):
@@ -99,19 +125,67 @@ def _downscale_if_wider(frame: np.ndarray, max_width: int) -> np.ndarray:
     return cv2.resize(frame, (max_width, new_h), interpolation=cv2.INTER_AREA)
 
 
-def _default_capture_factory(camera_index: int) -> cv2.VideoCapture:
-    cap = cv2.VideoCapture(camera_index, cv2.CAP_DSHOW)
-    if not cap.isOpened():
-        cap.release()
-        cap = cv2.VideoCapture(camera_index)
-    if cap.isOpened():
-        # MJPG avoids slow YUY2 USB bandwidth stalls on Windows webcams
-        cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
-        cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
-        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 360)
-        cap.set(cv2.CAP_PROP_FPS, 30)
-        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-    return cap
+DEFAULT_WINDOWS_BACKENDS: tuple[tuple[int, bool], ...] = (
+    # (OpenCV backend flag, apply 640x480 hint?) — never force MJPG so built-in/virtual cams never stall
+    (cv2.CAP_MSMF, True),
+    (cv2.CAP_DSHOW, True),
+    (cv2.CAP_DSHOW, False),
+    (cv2.CAP_ANY, False),
+)
+
+
+def _cv_open_backend(camera_index: int, backend: int) -> cv2.VideoCapture:
+    if backend == cv2.CAP_ANY:
+        return cv2.VideoCapture(camera_index)
+    return cv2.VideoCapture(camera_index, backend)
+
+
+def open_camera_with_fallback(
+    camera_index: int,
+    backends: Sequence[tuple[int, bool]] = DEFAULT_WINDOWS_BACKENDS,
+    opener: Callable[[int, int], Any] = _cv_open_backend,
+    warmup_reads: int = 3,
+) -> Any | None:
+    """Try multiple Windows OpenCV backends and verify a real frame before accepting the capture."""
+    for backend, apply_res in backends:
+        cap = None
+        try:
+            cap = opener(camera_index, backend)
+            if cap is None or not cap.isOpened():
+                if cap is not None:
+                    cap.release()
+                continue
+
+            if apply_res:
+                try:
+                    cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+                    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+                    cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+                except Exception:
+                    pass
+
+            got_frame = False
+            for _ in range(max(1, warmup_reads)):
+                ok, frame = cap.read()
+                if ok and frame is not None and getattr(frame, "size", 0) > 0:
+                    got_frame = True
+                    break
+                time.sleep(0.03)
+
+            if got_frame:
+                return cap
+            cap.release()
+        except Exception:
+            if cap is not None:
+                try:
+                    cap.release()
+                except Exception:
+                    pass
+    return None
+
+
+def _default_capture_factory(camera_index: int) -> Any | None:
+    return open_camera_with_fallback(camera_index)
 
 
 def _default_landmarker_factory() -> _MediaPipeLandmarkerAdapter:
@@ -141,6 +215,7 @@ class CameraWorker(QThread):
         self._target_fps = float(max(5.0, target_fps))
 
         self._lock = threading.Lock()
+        self._wake_event = threading.Event()
         self._running = True
         self._paused = False
         self._preview_enabled = False
@@ -157,6 +232,7 @@ class CameraWorker(QThread):
             if self._paused:
                 self._latest_preview = None
                 self._preview_signal_pending = False
+        self._wake_event.set()
 
     def set_preview_enabled(self, enabled: bool) -> None:
         with self._lock:
@@ -170,6 +246,14 @@ class CameraWorker(QThread):
             if int(index) != self._camera_index:
                 self._camera_index = int(index)
                 self._reopen_requested = True
+        self._wake_event.set()
+
+    def reconnect_now(self) -> None:
+        """Force immediate camera reopen (interrupts any retry backoff)."""
+        with self._lock:
+            self._reopen_requested = True
+            self._paused = False
+        self._wake_event.set()
 
     def take_latest_preview(self) -> tuple[np.ndarray, HandFrame] | None:
         """Atomically pop the newest preview frame (drops older queued frames cleanly)."""
@@ -182,6 +266,7 @@ class CameraWorker(QThread):
     def stop(self) -> None:
         with self._lock:
             self._running = False
+        self._wake_event.set()
 
     def _emit_status(self, status: CameraStatus, message: str) -> None:
         if status != self._last_status:
@@ -197,12 +282,10 @@ class CameraWorker(QThread):
                 pass
 
     def _sleep_interruptible(self, seconds: float) -> None:
-        deadline = time.monotonic() + max(0.0, seconds)
-        while time.monotonic() < deadline:
-            with self._lock:
-                if not self._running:
-                    return
-            time.sleep(min(0.015, max(0.0, deadline - time.monotonic())))
+        if seconds <= 0.0:
+            return
+        self._wake_event.wait(timeout=seconds)
+        self._wake_event.clear()
 
     def run(self) -> None:
         cap: Any = None

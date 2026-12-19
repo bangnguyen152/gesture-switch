@@ -117,6 +117,7 @@ class SystemTrayController(QSystemTrayIcon):
         on_toggle_pause: Callable[[], None],
         on_toggle_autostart: Callable[[bool], None],
         on_quit: Callable[[], None],
+        on_reboot: Callable[[], None] | None = None,
         autostart_checked: bool = False,
         parent=None,
     ) -> None:
@@ -125,6 +126,7 @@ class SystemTrayController(QSystemTrayIcon):
         self._on_toggle_pause = on_toggle_pause
         self._on_toggle_autostart = on_toggle_autostart
         self._on_quit = on_quit
+        self._on_reboot = on_reboot
 
         self.setToolTip("GestureSwitch — Đang khởi động")
 
@@ -149,6 +151,10 @@ class SystemTrayController(QSystemTrayIcon):
         menu.addAction(self._autostart_action)
 
         menu.addSeparator()
+        if self._on_reboot is not None:
+            reboot_action = QAction("🔁 Khởi động lại GestureSwitch", menu)
+            reboot_action.triggered.connect(self._on_reboot)
+            menu.addAction(reboot_action)
         quit_action = QAction("Thoát GestureSwitch", menu)
         quit_action.triggered.connect(self._on_quit)
         menu.addAction(quit_action)

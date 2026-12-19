@@ -164,3 +164,62 @@ def test_end_to_end_pipeline_routes_switch_pose_and_app_pose_with_mock_camera(qt
         assert fake_cam.paused is True
     finally:
         app_ctrl.shutdown()
+
+
+def test_settings_window_camera_dropdown_updates_config_and_camera_index(qtbot, tmp_path: Path):
+    from gesture_switch.vision.camera_worker import CameraDevice
+
+    store = ConfigStore(tmp_path / "config.json")
+    cfg = store.load()
+    win = SettingsWindow(
+        config=cfg,
+        on_config_changed=store.save,
+        on_toggle_pause=lambda: None,
+        on_visibility_changed=lambda _v: None,
+        on_record_switch_pose=lambda _a: None,
+        on_clear_switch_pose=lambda _a: None,
+        on_add_binding=lambda: None,
+        on_edit_binding=lambda _b: None,
+        available_cameras=[
+            CameraDevice(0, "IR Sensor"),
+            CameraDevice(1, "Logitech C920"),
+        ],
+    )
+    qtbot.addWidget(win)
+    win.select_camera_index_ui(1)
+    reloaded = store.load()
+    assert reloaded.settings.camera_index == 1
+
+
+def test_reboot_app_shuts_down_releases_mutex_and_spawns_new_process(qtbot, tmp_path: Path):
+    store = ConfigStore(tmp_path / "config.json")
+    wm = WindowManager(
+        own_pid=9999,
+        _window_lister=lambda: [],
+        _focus_impl=lambda _h, _r: True,
+        _launch_impl=lambda _p: True,
+    )
+    fake_cam = _FakeCameraWorker()
+    order: list[str] = []
+
+    orig_stop = fake_cam.stop
+
+    def tracked_stop():
+        order.append("stop_camera")
+        orig_stop()
+
+    fake_cam.stop = tracked_stop
+
+    app_ctrl = GestureSwitchApp(
+        config_store=store,
+        window_manager=wm,
+        camera_worker=fake_cam,
+        enable_tray=False,
+        enable_hotkey=False,
+        on_release_mutex=lambda: order.append("release_mutex"),
+        on_spawn_relaunch=lambda show_settings: order.append(f"relaunch:{show_settings}"),
+        on_quit_loop=lambda: order.append("quit_loop"),
+    )
+    app_ctrl.start()
+    app_ctrl.reboot_app(show_settings=True)
+    assert order == ["stop_camera", "release_mutex", "relaunch:True", "quit_loop"]

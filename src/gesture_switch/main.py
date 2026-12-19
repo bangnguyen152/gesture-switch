@@ -103,17 +103,25 @@ def main() -> int:
         )
         return 0
 
+    mutex_holder: list[int | None] = [mutex]
+
+    def _release_mutex() -> None:
+        h = mutex_holder[0]
+        if h is not None:
+            mutex_holder[0] = None
+            if sys.platform == "win32" and _kernel32 is not None:
+                _kernel32.CloseHandle(wintypes.HANDLE(h))
+
     try:
         if not _ensure_model_with_progress(qt_app):
             return 1
 
         start_minimized = "--minimized" in sys.argv
-        controller = GestureSwitchApp()
+        controller = GestureSwitchApp(on_release_mutex=_release_mutex)
         controller.start(show_settings=not start_minimized)
         return qt_app.exec()
     finally:
-        if sys.platform == "win32" and _kernel32 is not None and mutex:
-            _kernel32.CloseHandle(wintypes.HANDLE(mutex))
+        _release_mutex()
 
 
 if __name__ == "__main__":

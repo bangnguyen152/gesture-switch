@@ -36,6 +36,7 @@ from gesture_switch.models import (
     SwitchPoseBinding,
 )
 from gesture_switch.ui.preview_widget import CameraPreviewWidget
+from gesture_switch.vision.camera_worker import CameraDevice
 
 STUDIO_DARK_QSS = """
 QMainWindow, QWidget { background-color: #111520; color: #e2e8f0; font-family: 'Segoe UI'; font-size: 10pt; }
@@ -92,6 +93,9 @@ class SettingsWindow(QMainWindow):
         on_add_binding: Callable[[], None],
         on_edit_binding: Callable[[AppBinding], None],
         on_preview_hud: Callable[[], None] | None = None,
+        on_refresh_cameras: Callable[[], None] | None = None,
+        on_reboot_app: Callable[[], None] | None = None,
+        available_cameras: list[CameraDevice] | None = None,
         parent=None,
     ) -> None:
         super().__init__(parent)
@@ -108,6 +112,11 @@ class SettingsWindow(QMainWindow):
         self._on_add_binding = on_add_binding
         self._on_edit_binding = on_edit_binding
         self._on_preview_hud = on_preview_hud
+        self._on_refresh_cameras = on_refresh_cameras
+        self._on_reboot_app = on_reboot_app
+        self._available_cameras: list[CameraDevice] = list(available_cameras) if available_cameras else [
+            CameraDevice(0, "Camera 0 (Mặc định)")
+        ]
         self._allow_real_close = False
         self._syncing_ui = False
 
@@ -133,6 +142,19 @@ class SettingsWindow(QMainWindow):
         top_bar.addWidget(header, 1)
         left_layout.addLayout(top_bar)
 
+        cam_row = QHBoxLayout()
+        cam_row.addWidget(QLabel("Nguồn cam:"))
+        self._camera_combo = QComboBox()
+        self._camera_combo.currentIndexChanged.connect(self._emit_settings_update)
+        cam_row.addWidget(self._camera_combo, 1)
+        refresh_cam_btn = QPushButton("🔄 Quét / Thử lại")
+        refresh_cam_btn.setProperty("secondary", True)
+        refresh_cam_btn.clicked.connect(
+            lambda: self._on_refresh_cameras() if self._on_refresh_cameras else None
+        )
+        cam_row.addWidget(refresh_cam_btn)
+        left_layout.addLayout(cam_row)
+
         self._preview = CameraPreviewWidget()
         left_layout.addWidget(self._preview, 1)
 
@@ -141,10 +163,20 @@ class SettingsWindow(QMainWindow):
         self._cam_status_label.setWordWrap(True)
         left_layout.addWidget(self._cam_status_label)
 
-        self._pause_btn = QPushButton("⏸ Tạm dừng Camera (tắt webcam)")
+        action_row = QHBoxLayout()
+        self._pause_btn = QPushButton("⏸ Tạm dừng Camera")
         self._pause_btn.setProperty("pauseActive", True)
         self._pause_btn.clicked.connect(self._on_toggle_pause)
-        left_layout.addWidget(self._pause_btn)
+        action_row.addWidget(self._pause_btn, 1)
+
+        reboot_btn = QPushButton("🔁 Reboot app")
+        reboot_btn.setProperty("secondary", True)
+        reboot_btn.setToolTip("Khởi động lại toàn bộ ứng dụng GestureSwitch")
+        reboot_btn.clicked.connect(
+            lambda: self._on_reboot_app() if self._on_reboot_app else None
+        )
+        action_row.addWidget(reboot_btn)
+        left_layout.addLayout(action_row)
 
         tip = QLabel("Đóng cửa sổ sẽ thu gọn xuống khay hệ thống. Dùng phím tắt Ctrl+Alt+G hoặc nút trên để tạm dừng/bật camera bất cứ lúc nào.")
         tip.setStyleSheet("color: #64748b; font-size: 9pt;")
@@ -268,15 +300,6 @@ class SettingsWindow(QMainWindow):
         layout = QVBoxLayout(page)
         layout.setSpacing(12)
 
-        r1 = QHBoxLayout()
-        r1.addWidget(QLabel("Webcam (chỉ số camera):"))
-        self._camera_spin = QSpinBox()
-        self._camera_spin.setRange(0, 8)
-        self._camera_spin.valueChanged.connect(self._emit_settings_update)
-        r1.addWidget(self._camera_spin)
-        r1.addStretch(1)
-        layout.addLayout(r1)
-
         r2 = QHBoxLayout()
         r2.addWidget(QLabel("Khi chạm app đầu / cuối danh sách:"))
         self._boundary_combo = QComboBox()
@@ -354,6 +377,31 @@ class SettingsWindow(QMainWindow):
         if idx >= 0:
             self._boundary_combo.setCurrentIndex(idx)
 
+    def set_available_cameras(self, cameras: list[CameraDevice]) -> None:
+        self._available_cameras = list(cameras) if cameras else [CameraDevice(0, "Camera 0 (Mặc định)")]
+        self._syncing_ui = True
+        try:
+            self._populate_camera_combo(self._config.settings.camera_index)
+        finally:
+            self._syncing_ui = False
+
+    def select_camera_index_ui(self, camera_index: int) -> None:
+        idx = self._camera_combo.findData(int(camera_index))
+        if idx >= 0:
+            self._camera_combo.setCurrentIndex(idx)
+
+    def _populate_camera_combo(self, selected_index: int) -> None:
+        self._camera_combo.clear()
+        seen_indices: set[int] = set()
+        for dev in self._available_cameras:
+            self._camera_combo.addItem(f"[{dev.index}] {dev.name}", dev.index)
+            seen_indices.add(dev.index)
+        if selected_index not in seen_indices:
+            self._camera_combo.addItem(f"[{selected_index}] Camera {selected_index}", selected_index)
+        idx = self._camera_combo.findData(selected_index)
+        if idx >= 0:
+            self._camera_combo.setCurrentIndex(idx)
+
     def refresh_from_config(self, config: AppConfig) -> None:
         self._config = config
         self._syncing_ui = True
@@ -365,7 +413,7 @@ class SettingsWindow(QMainWindow):
             self._rebuild_bindings_list()
 
             s = config.settings
-            self._camera_spin.setValue(s.camera_index)
+            self._populate_camera_combo(s.camera_index)
             idx = self._boundary_combo.findData(s.boundary_mode.value)
             if idx >= 0:
                 self._boundary_combo.setCurrentIndex(idx)
@@ -465,7 +513,8 @@ class SettingsWindow(QMainWindow):
         if self._syncing_ui:
             return
         s = self._config.settings
-        s.camera_index = int(self._camera_spin.value())
+        cam_data = self._camera_combo.currentData()
+        s.camera_index = int(cam_data) if cam_data is not None else 0
         raw_boundary = self._boundary_combo.currentData()
         s.boundary_mode = BoundaryMode(raw_boundary) if raw_boundary else BoundaryMode.WRAP
         s.pose_sensitivity = self._pose_slider.value() / 100.0
@@ -491,7 +540,7 @@ class SettingsWindow(QMainWindow):
             self._pause_btn.setProperty("resumeActive", True)
             self._preview.clear_preview("Đã tạm dừng camera (đèn webcam đã tắt)")
         else:
-            self._pause_btn.setText("⏸ Tạm dừng Camera (tắt webcam)")
+            self._pause_btn.setText("⏸ Tạm dừng Camera")
             self._pause_btn.setProperty("pauseActive", True)
             self._pause_btn.setProperty("resumeActive", False)
             if status in ("reconnecting", "error"):

@@ -4,9 +4,12 @@ import numpy as np
 
 from gesture_switch.vision.camera_worker import (
     STEADY_TARGET_FPS,
+    CameraDevice,
     CameraStatus,
     CameraWorker,
     convert_mediapipe_result,
+    list_available_cameras,
+    open_camera_with_fallback,
 )
 
 
@@ -196,3 +199,108 @@ def test_camera_disconnect_and_exceptions_recover_cleanly(qtbot):
     finally:
         worker.stop()
         worker.wait(2000)
+
+
+def test_open_camera_with_fallback_skips_phantom_open_backend():
+    class ZombieCapture:
+        def __init__(self):
+            self.released = False
+
+        def isOpened(self):
+            return True
+
+        def set(self, *_args):
+            return True
+
+        def read(self):
+            return False, None
+
+        def release(self):
+            self.released = True
+
+    class GoodCapture:
+        def __init__(self):
+            self.released = False
+
+        def isOpened(self):
+            return True
+
+        def set(self, *_args):
+            return True
+
+        def read(self):
+            return True, np.zeros((120, 160, 3), dtype=np.uint8)
+
+        def release(self):
+            self.released = True
+
+    zombie = ZombieCapture()
+    good = GoodCapture()
+    attempts = [zombie, good]
+    idx = 0
+
+    def fake_opener(_cam_idx: int, _backend: int):
+        nonlocal idx
+        cap = attempts[idx]
+        idx += 1
+        return cap
+
+    chosen = open_camera_with_fallback(
+        0,
+        backends=[(1, False), (2, False)],
+        opener=fake_opener,
+    )
+    assert chosen is good
+    assert zombie.released is True
+    assert good.released is False
+
+
+def test_switching_camera_index_wakes_worker_immediately_during_retry(qtbot):
+    class DeadCapture:
+        def isOpened(self):
+            return False
+
+        def release(self):
+            pass
+
+    class GoodCapture:
+        def isOpened(self):
+            return True
+
+        def read(self):
+            return True, np.zeros((120, 160, 3), dtype=np.uint8)
+
+        def release(self):
+            pass
+
+    class FakeLandmarker:
+        def detect_for_video(self, _rgb, _ts):
+            return _fake_mp_result("Right", 0.3)
+
+        def close(self):
+            pass
+
+    statuses: list[str] = []
+    frames = []
+    worker = CameraWorker(
+        camera_index=0,
+        capture_factory=lambda idx: GoodCapture() if idx == 1 else DeadCapture(),
+        landmarker_factory=lambda: FakeLandmarker(),
+        retry_interval_sec=10.0,  # Long retry so test fails if wake-event doesn't interrupt sleep!
+    )
+    worker.status_changed.connect(lambda st, _m: statuses.append(st))
+    worker.hand_frame_ready.connect(lambda f: frames.append(f))
+    worker.start()
+    try:
+        qtbot.waitUntil(lambda: CameraStatus.RECONNECTING.value in statuses, timeout=1500)
+        worker.set_camera_index(1)
+        qtbot.waitUntil(lambda: len(frames) >= 1 and statuses[-1] == CameraStatus.ACTIVE.value, timeout=1000)
+    finally:
+        worker.stop()
+        worker.wait(2000)
+
+
+def test_list_available_cameras_returns_nonempty_list():
+    cams = list_available_cameras()
+    assert len(cams) >= 1
+    assert all(isinstance(c, CameraDevice) for c in cams)

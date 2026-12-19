@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import os
 from pathlib import Path
+import subprocess
+import sys
 import time
 from typing import Any
 
@@ -27,9 +30,25 @@ from gesture_switch.ui.hud_overlay import HudOverlay
 from gesture_switch.ui.recorder_dialogs import PoseRecorderDialog, SwitchPoseRecorderDialog
 from gesture_switch.ui.settings_window import SettingsWindow
 from gesture_switch.ui.tray_app import GlobalHotkeyFilter, SystemTrayController
-from gesture_switch.vision.camera_worker import CameraWorker
+from gesture_switch.vision.camera_worker import CameraWorker, list_available_cameras
 from gesture_switch.windows.switcher_session import SwitcherSession
 from gesture_switch.windows.window_manager import WindowManager
+
+
+def _default_spawn_relaunch(show_settings: bool) -> None:
+    project_root = Path(__file__).resolve().parents[2]
+    args = [sys.executable, "-m", "gesture_switch.main"]
+    if not show_settings:
+        args.append("--minimized")
+    flags = 0
+    if sys.platform == "win32":
+        flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+    subprocess.Popen(
+        args,
+        cwd=str(project_root) if project_root.exists() else None,
+        creationflags=flags,
+        close_fds=True,
+    )
 
 
 def _autostart_command() -> str:
@@ -48,6 +67,9 @@ class GestureSwitchApp(QObject):
         camera_worker: Any | None = None,
         enable_tray: bool = True,
         enable_hotkey: bool = True,
+        on_release_mutex: Callable[[], None] | None = None,
+        on_spawn_relaunch: Callable[[bool], None] | None = None,
+        on_quit_loop: Callable[[], None] | None = None,
         parent=None,
     ) -> None:
         super().__init__(parent)
@@ -64,6 +86,9 @@ class GestureSwitchApp(QObject):
         self._camera = camera_worker or CameraWorker(
             camera_index=self._config.settings.camera_index
         )
+        self._on_release_mutex = on_release_mutex
+        self._on_spawn_relaunch = on_spawn_relaunch or _default_spawn_relaunch
+        self._on_quit_loop = on_quit_loop
         self._hud = HudOverlay(effect_style=self._config.settings.hud_effect_style)
         self._icon_provider = QFileIconProvider()
         self._icon_cache: dict[str, QIcon] = {}
@@ -81,6 +106,9 @@ class GestureSwitchApp(QObject):
             on_add_binding=self._open_add_binding_dialog,
             on_edit_binding=self._open_edit_binding_dialog,
             on_preview_hud=self._hud.show_effect_preview,
+            on_refresh_cameras=self.refresh_cameras,
+            on_reboot_app=lambda: self.reboot_app(show_settings=True),
+            available_cameras=list_available_cameras(),
         )
 
         self._tray: SystemTrayController | None = None
@@ -90,6 +118,7 @@ class GestureSwitchApp(QObject):
                 on_toggle_pause=self.toggle_pause,
                 on_toggle_autostart=self._on_tray_toggle_autostart,
                 on_quit=self.quit_app,
+                on_reboot=lambda: self.reboot_app(show_settings=self._settings_window.isVisible()),
                 autostart_checked=self._config.settings.start_with_windows,
             )
 
@@ -340,6 +369,33 @@ class GestureSwitchApp(QObject):
         finally:
             self._active_recorder = None
             self._camera.set_preview_enabled(self._settings_window.isVisible())
+
+    def refresh_cameras(self) -> None:
+        """Re-scan connected Windows webcams and immediately retry opening the selected camera."""
+        cams = list_available_cameras()
+        self._settings_window.set_available_cameras(cams)
+        if self._paused:
+            self._paused = False
+            self._engine.set_live_trigger_enabled(self._active_recorder is None)
+        if hasattr(self._camera, "reconnect_now"):
+            self._camera.reconnect_now()
+
+    def reboot_app(self, show_settings: bool = True) -> None:
+        """Cleanly release camera & single-instance mutex, spawn a fresh instance, and exit."""
+        try:
+            self._store.save(self._config)
+        except OSError:
+            pass
+        self.shutdown()
+        if self._on_release_mutex is not None:
+            self._on_release_mutex()
+        self._on_spawn_relaunch(show_settings)
+        if self._on_quit_loop is not None:
+            self._on_quit_loop()
+        else:
+            app = QApplication.instance()
+            if app is not None:
+                app.quit()
 
     def shutdown(self) -> None:
         self._tick_timer.stop()
