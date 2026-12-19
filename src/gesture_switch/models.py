@@ -31,6 +31,12 @@ class HudEffectStyle(str, Enum):
     MINIMAL_GLASS = "minimal_glass"
 
 
+class CameraPowerMode(str, Enum):
+    ECO = "eco"
+    BALANCED = "balanced"
+    PERFORMANCE = "performance"
+
+
 class PresetGesture(str, Enum):
     POINTING_UP = "pointing_up"
     PEACE = "peace"
@@ -127,6 +133,9 @@ class MotionTemplate:
 @dataclass(slots=True)
 class GeneralSettings:
     camera_index: int = 0
+    camera_power_mode: CameraPowerMode = CameraPowerMode.BALANCED
+    motion_gate_enabled: bool = True
+    camera_idle_sleep_minutes: int = 0
     pose_sensitivity: float = 0.78
     pose_hold_seconds: float = 0.5
     switch_hold_seconds: float = 0.35

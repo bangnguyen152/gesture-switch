@@ -35,23 +35,37 @@ from gesture_switch.windows.switcher_session import SwitcherSession
 from gesture_switch.windows.window_manager import WindowManager
 
 
-def _default_spawn_relaunch(show_settings: bool) -> None:
-    project_root = Path(__file__).resolve().parents[2]
-    args = [sys.executable, "-m", "gesture_switch.main"]
+def _relaunch_args(show_settings: bool) -> list[str]:
+    if getattr(sys, "frozen", False):
+        args = [sys.executable]
+    else:
+        args = [sys.executable, "-m", "gesture_switch.main"]
     if not show_settings:
         args.append("--minimized")
+    return args
+
+
+def _default_spawn_relaunch(show_settings: bool) -> None:
+    args = _relaunch_args(show_settings)
+    cwd = (
+        Path(sys.executable).resolve().parent
+        if getattr(sys, "frozen", False)
+        else Path(__file__).resolve().parents[2]
+    )
     flags = 0
     if sys.platform == "win32":
         flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
     subprocess.Popen(
         args,
-        cwd=str(project_root) if project_root.exists() else None,
+        cwd=str(cwd) if cwd.exists() else None,
         creationflags=flags,
         close_fds=True,
     )
 
 
 def _autostart_command() -> str:
+    if getattr(sys, "frozen", False):
+        return f'"{sys.executable}" --minimized'
     project_root = Path(__file__).resolve().parents[2]
     vbs = project_root / "run_silent.vbs"
     if vbs.exists():
@@ -84,7 +98,10 @@ class GestureSwitchApp(QObject):
         )
 
         self._camera = camera_worker or CameraWorker(
-            camera_index=self._config.settings.camera_index
+            camera_index=self._config.settings.camera_index,
+            power_mode=self._config.settings.camera_power_mode,
+            motion_gate_enabled=self._config.settings.motion_gate_enabled,
+            idle_sleep_seconds=self._config.settings.camera_idle_sleep_minutes * 60.0,
         )
         self._on_release_mutex = on_release_mutex
         self._on_spawn_relaunch = on_spawn_relaunch or _default_spawn_relaunch
@@ -166,6 +183,18 @@ class GestureSwitchApp(QObject):
         self._camera.set_preview_enabled(visible or self._active_recorder is not None)
 
     def toggle_pause(self) -> None:
+        if getattr(self, "_camera_sleeping", False):
+            self._camera_sleeping = False
+            self._paused = False
+            if hasattr(self._camera, "reconnect_now"):
+                self._camera.reconnect_now()
+            else:
+                self._camera.set_paused(False)
+            self._engine.set_live_trigger_enabled(self._active_recorder is None)
+            if self._config.settings.show_hud:
+                self._hud.show_action_toast("Đã đánh thức Camera", duration_ms=1000)
+            return
+
         self._paused = not self._paused
         self._camera.set_paused(self._paused)
         if self._paused:
@@ -180,6 +209,12 @@ class GestureSwitchApp(QObject):
                 self._hud.show_action_toast("Đã bật lại Camera", duration_ms=1000)
 
     def _on_camera_status(self, status: str, message: str) -> None:
+        was_sleeping = getattr(self, "_camera_sleeping", False)
+        self._camera_sleeping = status == "sleeping"
+        if self._camera_sleeping and not was_sleeping and self._config.settings.show_hud:
+            self._hud.show_action_toast(
+                "🌙 Camera đã nghỉ cho mát (Ctrl+Alt+G để bật lại)", duration_ms=2000
+            )
         self._settings_window.set_camera_status(status, message)
         if self._tray is not None:
             self._tray.set_status(status, message)
@@ -255,6 +290,12 @@ class GestureSwitchApp(QObject):
         self._switcher.set_boundary_mode(config.settings.boundary_mode)
         self._hud.set_effect_style(config.settings.hud_effect_style)
         self._camera.set_camera_index(config.settings.camera_index)
+        if hasattr(self._camera, "set_power_settings"):
+            self._camera.set_power_settings(
+                power_mode=config.settings.camera_power_mode,
+                motion_gate_enabled=config.settings.motion_gate_enabled,
+                idle_sleep_seconds=config.settings.camera_idle_sleep_minutes * 60.0,
+            )
 
         if self._hotkey_filter is not None:
             self._hotkey_filter.register(config.settings.pause_hotkey)

@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import numpy as np
-from PySide6.QtCore import QPointF, Qt
-from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPen
+from PySide6.QtCore import QPointF, QRectF, Qt
+from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import QWidget
 
 from gesture_switch.models import HandFrame
@@ -60,7 +60,11 @@ class CameraPreviewWidget(QWidget):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
 
         rect = self.rect()
-        painter.fillRect(rect, QColor("#0d1017"))
+        clip_path = QPainterPath()
+        clip_path.addRoundedRect(QRectF(rect).adjusted(1, 1, -1, -1), 14.0, 14.0)
+        painter.save()
+        painter.setClipPath(clip_path)
+        painter.fillRect(rect, QColor("#090d16"))
 
         draw_rect = rect
         if self._image is not None:
@@ -74,8 +78,13 @@ class CameraPreviewWidget(QWidget):
             draw_rect = scaled.rect().translated(x0, y0)
             painter.drawImage(draw_rect, scaled)
         else:
-            painter.setPen(QColor("#8b95a7"))
+            painter.setPen(QColor("#94a3b8"))
+            painter.setFont(QFont("Segoe UI", 10))
             painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, self._status_text)
+            painter.restore()
+            painter.setPen(QPen(QColor(255, 255, 255, 26), 1.2))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawPath(clip_path)
             return
 
         # Draw motion trail if recording
@@ -129,8 +138,8 @@ class CameraPreviewWidget(QWidget):
             badge_h = 28
             badge_rect = draw_rect.adjusted(10, draw_rect.height() - badge_h - 10, -10, -10)
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QColor(15, 18, 26, 195))
-            painter.drawRoundedRect(badge_rect, 8, 8)
+            painter.setBrush(QColor(10, 14, 24, 205))
+            painter.drawRoundedRect(badge_rect, 9, 9)
             painter.setPen(QColor("#e5e7eb"))
             painter.setFont(QFont("Segoe UI", 9))
             painter.drawText(
@@ -138,3 +147,8 @@ class CameraPreviewWidget(QWidget):
                 Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
                 self._status_text,
             )
+
+        painter.restore()
+        painter.setPen(QPen(QColor(255, 255, 255, 28), 1.2))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawPath(clip_path)

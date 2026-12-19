@@ -15,6 +15,7 @@ from gesture_switch.models import (
     AppConfig,
     AppTarget,
     BoundaryMode,
+    CameraPowerMode,
     GeneralSettings,
     HandMode,
     HudEffectStyle,
@@ -152,6 +153,9 @@ def _serialize_config(config: AppConfig) -> dict[str, Any]:
         "version": int(config.version),
         "settings": {
             "camera_index": int(s.camera_index),
+            "camera_power_mode": s.camera_power_mode.value,
+            "motion_gate_enabled": bool(s.motion_gate_enabled),
+            "camera_idle_sleep_minutes": int(s.camera_idle_sleep_minutes),
             "pose_sensitivity": float(s.pose_sensitivity),
             "pose_hold_seconds": float(s.pose_hold_seconds),
             "switch_hold_seconds": float(s.switch_hold_seconds),
@@ -173,6 +177,11 @@ def _deserialize_config(raw: dict[str, Any]) -> AppConfig:
     s_raw = raw.get("settings", {})
     settings = GeneralSettings(
         camera_index=int(s_raw.get("camera_index", 0)),
+        camera_power_mode=CameraPowerMode(
+            s_raw.get("camera_power_mode", CameraPowerMode.BALANCED.value)
+        ),
+        motion_gate_enabled=bool(s_raw.get("motion_gate_enabled", True)),
+        camera_idle_sleep_minutes=max(0, int(s_raw.get("camera_idle_sleep_minutes", 0))),
         pose_sensitivity=float(s_raw.get("pose_sensitivity", 0.78)),
         pose_hold_seconds=float(s_raw.get("pose_hold_seconds", 0.5)),
         switch_hold_seconds=float(s_raw.get("switch_hold_seconds", 0.35)),

@@ -93,6 +93,7 @@ def make_tray_icon(status: str = "active") -> QIcon:
     color_map = {
         "active": "#22c55e",
         "paused": "#64748b",
+        "sleeping": "#818cf8",
         "reconnecting": "#f59e0b",
         "error": "#ef4444",
     }
@@ -174,10 +175,10 @@ class SystemTrayController(QSystemTrayIcon):
         self.setIcon(make_tray_icon(status))
         self.setToolTip(f"GestureSwitch — {message}")
         self._status_action.setText(f"Trạng thái: {message}")
-        if status == "paused":
-            self._pause_action.setText("Tiếp tục nhận diện (bật camera)")
+        if status in ("paused", "sleeping"):
+            self._pause_action.setText("▶ Bật lại / Đánh thức camera")
         else:
-            self._pause_action.setText("Tạm dừng (tắt camera)")
+            self._pause_action.setText("⏸ Tạm dừng (tắt camera)")
 
     def set_autostart_checked(self, checked: bool) -> None:
         self._autostart_action.setChecked(checked)

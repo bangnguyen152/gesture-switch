@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 import os
 from pathlib import Path
+import sys
 import urllib.request
 
 MODEL_URL = (
@@ -15,7 +16,24 @@ MIN_VALID_BYTES = 1_000_000
 DEFAULT_TIMEOUT_SEC = 30.0
 
 
+def bundled_model_path() -> Path | None:
+    """Locate a hand_landmarker.task bundled inside a portable PyInstaller build, if present."""
+    candidates: list[Path] = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(meipass) / "models" / "hand_landmarker.task")
+    if getattr(sys, "frozen", False):
+        candidates.append(Path(sys.executable).resolve().parent / "models" / "hand_landmarker.task")
+    for c in candidates:
+        if c.exists() and c.stat().st_size >= MIN_VALID_BYTES:
+            return c
+    return None
+
+
 def default_model_path() -> Path:
+    bundled = bundled_model_path()
+    if bundled is not None:
+        return bundled
     local_app = os.environ.get("LOCALAPPDATA")
     if local_app:
         return Path(local_app) / "GestureSwitch" / "models" / "hand_landmarker.task"
