@@ -1,10 +1,11 @@
-"""Unified GestureEngine evaluating static poses for Switch Left/Right and App Launch."""
+"""Unified GestureEngine with 3D One-Euro smoothing, live confidence, and grace-window matching."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 
 from gesture_switch.gestures.pose_matcher import PoseMatcher
+from gesture_switch.gestures.smoother import HandLandmarkSmoother
 from gesture_switch.models import AppConfig, GestureEvent, HandFrame, HoldProgress
 
 
@@ -18,6 +19,7 @@ class EngineUpdate:
 class GestureEngine:
     def __init__(self, config: AppConfig) -> None:
         self._live_trigger_enabled: bool = True
+        self._smoother = HandLandmarkSmoother()
         self._pose_matcher = PoseMatcher(
             bindings=config.bindings,
             similarity_threshold=self._pose_threshold(config.settings.pose_sensitivity),
@@ -35,6 +37,7 @@ class GestureEngine:
         self._live_trigger_enabled = bool(enabled)
         if not self._live_trigger_enabled:
             self._pose_matcher.reset()
+            self._smoother.reset()
 
     def update_config(self, config: AppConfig) -> None:
         self._pose_matcher.update_config(
@@ -50,11 +53,9 @@ class GestureEngine:
         if not self._live_trigger_enabled:
             return EngineUpdate(status_text="Đang tạm dừng kích hoạt (đang ghi mẫu)")
 
-        if not frame.hands:
-            self._pose_matcher.process(frame)
-            return EngineUpdate(status_text="Chưa thấy tay trong khung hình")
+        smooth_frame = self._smoother.smooth(frame)
+        pose_event, hold_progress = self._pose_matcher.process(smooth_frame)
 
-        pose_event, hold_progress = self._pose_matcher.process(frame)
         if pose_event is not None:
             return EngineUpdate(
                 event=pose_event,
@@ -69,8 +70,19 @@ class GestureEngine:
                 status_text=f"Đang giữ: {hold_progress.binding_name} ({pct}%)",
             )
 
+        if not smooth_frame.hands:
+            return EngineUpdate(status_text="Chưa thấy tay trong khung hình")
+
+        has_3d = any(h.world_landmarks is not None for h in smooth_frame.hands)
+        tag = "3D" if has_3d else "2D"
         sides = ", ".join(
             "Tay trái" if h.handedness == "Left" else "Tay phải"
-            for h in frame.hands
+            for h in smooth_frame.hands
         )
-        return EngineUpdate(status_text=f"Đang theo dõi: {sides}")
+        best = self._pose_matcher.last_best_match
+        if best is not None:
+            name, score = best
+            return EngineUpdate(
+                status_text=f"{sides} ({tag})  •  Gần nhất: {name} ({int(round(score * 100))}%)"
+            )
+        return EngineUpdate(status_text=f"Đang theo dõi: {sides} ({tag})")

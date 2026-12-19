@@ -97,6 +97,14 @@ def compare_pose_templates(a: PoseTemplate, b: PoseTemplate) -> float:
     return pose_similarity(a.single_vec, b.single_vec)
 
 
+def _landmarks_for_space(
+    hand: DetectedHand, space: Literal["world_3d", "screen_2d"]
+) -> list:
+    if space == "world_3d" and hand.world_landmarks is not None:
+        return hand.world_landmarks
+    return hand.landmarks
+
+
 def _select_hands_by_side(
     hands: Sequence[DetectedHand],
 ) -> dict[str, DetectedHand]:
@@ -121,6 +129,7 @@ class PoseMatcher:
         switch_right: SwitchPoseBinding | None = None,
         switch_hold_seconds: float = 0.35,
         switch_repeat_seconds: float = 0.70,
+        hold_grace_seconds: float = 0.16,
     ) -> None:
         self._threshold = float(similarity_threshold)
         self._margin = float(margin)
@@ -128,6 +137,7 @@ class PoseMatcher:
         self._switch_hold_ms = int(max(switch_hold_seconds, 0.05) * 1000)
         self._switch_repeat_ms = int(max(switch_repeat_seconds, 0.25) * 1000)
         self._cooldown_ms = int(max(cooldown_seconds, 0.0) * 1000)
+        self._hold_grace_ms = int(max(hold_grace_seconds, 0.0) * 1000)
         self._max_steady_speed = float(max_steady_speed)
 
         self._entries: list[_PoseEntry] = []
@@ -139,10 +149,13 @@ class PoseMatcher:
         }
         self._active_entry_id: str | None = None
         self._hold_start_ms: int | None = None
+        self._last_match_ms: int = 0
+        self._last_hold_progress: HoldProgress | None = None
         self._last_trigger_ms: dict[str, int] = {}
         self._awaiting_release_id: str | None = None
         self._repeating_switch_id: str | None = None
         self._last_repeat_ms: int = 0
+        self.last_best_match: tuple[str, float] | None = None
 
     def _rebuild_entries(
         self,
@@ -215,9 +228,12 @@ class PoseMatcher:
         self._pos_history["Right"].clear()
         self._active_entry_id = None
         self._hold_start_ms = None
+        self._last_match_ms = 0
+        self._last_hold_progress = None
         self._awaiting_release_id = None
         self._repeating_switch_id = None
         self._last_repeat_ms = 0
+        self.last_best_match = None
 
     def _update_and_check_steady(
         self, side: str, hand: DetectedHand, timestamp_ms: int
@@ -241,13 +257,8 @@ class PoseMatcher:
         self,
         left_hand: DetectedHand,
         right_hand: DetectedHand,
-    ) -> tuple[_PoseEntry | None, float]:
-        l_vec = extract_hand_pose_vector(
-            left_hand.landmarks, "Left", mirror_to_canonical=False
-        )
-        r_vec = extract_hand_pose_vector(
-            right_hand.landmarks, "Right", mirror_to_canonical=False
-        )
+    ) -> tuple[_PoseEntry | None, float, tuple[str, float] | None]:
+        vec_cache: dict[str, tuple[np.ndarray, np.ndarray]] = {}
         rel_vec = extract_relative_wrist_vector(left_hand, right_hand)
 
         scored: list[tuple[float, _PoseEntry]] = []
@@ -256,19 +267,30 @@ class PoseMatcher:
                 continue
             if entry.pose.left_vec is None or entry.pose.right_vec is None:
                 continue
+            space = entry.pose.space
+            if space not in vec_cache:
+                l_vec = extract_hand_pose_vector(
+                    _landmarks_for_space(left_hand, space), "Left", mirror_to_canonical=False
+                )
+                r_vec = extract_hand_pose_vector(
+                    _landmarks_for_space(right_hand, space), "Right", mirror_to_canonical=False
+                )
+                vec_cache[space] = (l_vec, r_vec)
+            l_vec, r_vec = vec_cache[space]
             ls = pose_similarity(l_vec, entry.pose.left_vec)
             rs = pose_similarity(r_vec, entry.pose.right_vec)
             rel = _vec_rel_similarity(rel_vec, entry.pose.rel_wrist_vec)
             scored.append((0.45 * ls + 0.45 * rs + 0.10 * rel, entry))
-        return self._pick_best(scored)
+
+        picked, score = self._pick_best(scored)
+        top = (scored[0][1].name, scored[0][0]) if scored else None
+        return picked, score, top
 
     def _score_single_hand(
         self,
         hand: DetectedHand,
-    ) -> tuple[_PoseEntry | None, float]:
-        canonical_vec = extract_hand_pose_vector(
-            hand.landmarks, hand.handedness, mirror_to_canonical=True
-        )
+    ) -> tuple[_PoseEntry | None, float, tuple[str, float] | None]:
+        vec_cache: dict[str, np.ndarray] = {}
         scored: list[tuple[float, _PoseEntry]] = []
         for entry in self._entries:
             if entry.pose.hand_mode == HandMode.BOTH or entry.pose.single_vec is None:
@@ -277,8 +299,18 @@ class PoseMatcher:
                 continue
             if entry.pose.hand_mode == HandMode.RIGHT and hand.handedness != "Right":
                 continue
-            scored.append((pose_similarity(canonical_vec, entry.pose.single_vec), entry))
-        return self._pick_best(scored)
+            space = entry.pose.space
+            if space not in vec_cache:
+                vec_cache[space] = extract_hand_pose_vector(
+                    _landmarks_for_space(hand, space),
+                    hand.handedness,
+                    mirror_to_canonical=True,
+                )
+            scored.append((pose_similarity(vec_cache[space], entry.pose.single_vec), entry))
+
+        picked, score = self._pick_best(scored)
+        top = (scored[0][1].name, scored[0][0]) if scored else None
+        return picked, score, top
 
     def _pick_best(
         self, scored: list[tuple[float, _PoseEntry]]
@@ -307,20 +339,28 @@ class PoseMatcher:
                 steady_hands[side] = hand
 
         matched: _PoseEntry | None = None
+        top_candidate: tuple[str, float] | None = None
+
         if "Left" in steady_hands and "Right" in steady_hands:
-            matched, _ = self._score_two_hand(
+            matched, _, top_2h = self._score_two_hand(
                 steady_hands["Left"], steady_hands["Right"]
             )
+            if top_2h is not None:
+                top_candidate = top_2h
 
         if matched is None and steady_hands:
             best_single: _PoseEntry | None = None
             best_score = 0.0
             for hand in steady_hands.values():
-                cand, score = self._score_single_hand(hand)
+                cand, score, top_1h = self._score_single_hand(hand)
+                if top_1h is not None and (top_candidate is None or top_1h[1] > top_candidate[1]):
+                    top_candidate = top_1h
                 if cand is not None and score > best_score:
                     best_single = cand
                     best_score = score
             matched = best_single
+
+        self.last_best_match = top_candidate
 
         # Release gating for non-repeatable app-launch poses
         if self._awaiting_release_id is not None:
@@ -329,16 +369,32 @@ class PoseMatcher:
             else:
                 return None, None
 
-        # Clear repeat state if user stopped holding the switch pose
+        # Clear repeat state if user stopped holding the switch pose (with grace window)
         if self._repeating_switch_id is not None:
             if matched is None or matched.id != self._repeating_switch_id:
-                self._repeating_switch_id = None
-                self._last_repeat_ms = 0
+                if (frame.timestamp_ms - self._last_match_ms) > self._hold_grace_ms:
+                    self._repeating_switch_id = None
+                    self._last_repeat_ms = 0
+                else:
+                    return None, None
 
         if matched is None:
+            # Brief frame-dropout grace window: survive brief occlusion/flicker,
+            # but immediately cancel hold if a visible hand is actively moving fast.
+            hand_moving_fast = bool(by_side) and len(steady_hands) < len(by_side)
+            if (
+                not hand_moving_fast
+                and self._active_entry_id is not None
+                and self._last_hold_progress is not None
+                and (frame.timestamp_ms - self._last_match_ms) <= self._hold_grace_ms
+            ):
+                return None, self._last_hold_progress
             self._active_entry_id = None
             self._hold_start_ms = None
+            self._last_hold_progress = None
             return None, None
+
+        self._last_match_ms = frame.timestamp_ms
 
         # Gentle repeat step while continuing to hold a switch_left / switch_right pose
         if matched.repeatable and self._repeating_switch_id == matched.id:
@@ -367,10 +423,12 @@ class PoseMatcher:
             exe_path=matched.exe_path,
             progress=progress,
         )
+        self._last_hold_progress = hold
 
         if elapsed_ms >= matched.hold_ms:
             self._active_entry_id = None
             self._hold_start_ms = None
+            self._last_hold_progress = None
             if matched.repeatable:
                 self._repeating_switch_id = matched.id
                 self._last_repeat_ms = frame.timestamp_ms
@@ -405,17 +463,29 @@ def build_pose_template(
         rel_vecs: list[np.ndarray] = []
         centers_l: list[tuple[float, float]] = []
         centers_r: list[tuple[float, float]] = []
+        world_hits = 0
 
         for frame in frames:
             by_side = _select_hands_by_side(frame.hands)
             if "Left" not in by_side or "Right" not in by_side:
                 continue
             lh, rh = by_side["Left"], by_side["Right"]
+            use_3d = lh.world_landmarks is not None and rh.world_landmarks is not None
+            if use_3d:
+                world_hits += 1
             left_vecs.append(
-                extract_hand_pose_vector(lh.landmarks, "Left", mirror_to_canonical=False)
+                extract_hand_pose_vector(
+                    lh.world_landmarks if use_3d else lh.landmarks,
+                    "Left",
+                    mirror_to_canonical=False,
+                )
             )
             right_vecs.append(
-                extract_hand_pose_vector(rh.landmarks, "Right", mirror_to_canonical=False)
+                extract_hand_pose_vector(
+                    rh.world_landmarks if use_3d else rh.landmarks,
+                    "Right",
+                    mirror_to_canonical=False,
+                )
             )
             rel_vecs.append(extract_relative_wrist_vector(lh, rh))
             centers_l.append(palm_center(lh.landmarks))
@@ -439,16 +509,21 @@ def build_pose_template(
                 collisions=[],
             )
 
+        space: Literal["world_3d", "screen_2d"] = (
+            "world_3d" if world_hits == len(left_vecs) else "screen_2d"
+        )
         template = PoseTemplate(
             hand_mode=HandMode.BOTH,
             left_vec=np.mean(np.stack(left_vecs), axis=0).astype(float).tolist(),
             right_vec=np.mean(np.stack(right_vecs), axis=0).astype(float).tolist(),
             single_vec=None,
             rel_wrist_vec=np.mean(np.stack(rel_vecs), axis=0).astype(float).tolist(),
+            space=space,
         )
     else:
         vecs: list[np.ndarray] = []
         centers: list[tuple[float, float]] = []
+        world_hits = 0
 
         for frame in frames:
             by_side = _select_hands_by_side(frame.hands)
@@ -462,9 +537,12 @@ def build_pose_template(
 
             if target_hand is None:
                 continue
+            use_3d = target_hand.world_landmarks is not None
+            if use_3d:
+                world_hits += 1
             vecs.append(
                 extract_hand_pose_vector(
-                    target_hand.landmarks,
+                    target_hand.world_landmarks if use_3d else target_hand.landmarks,
                     target_hand.handedness,
                     mirror_to_canonical=True,
                 )
@@ -488,12 +566,14 @@ def build_pose_template(
                 collisions=[],
             )
 
+        space = "world_3d" if world_hits == len(vecs) else "screen_2d"
         template = PoseTemplate(
             hand_mode=hand_mode,
             left_vec=None,
             right_vec=None,
             single_vec=np.mean(np.stack(vecs), axis=0).astype(float).tolist(),
             rel_wrist_vec=None,
+            space=space,
         )
 
     collisions: list[CollisionWarning] = []

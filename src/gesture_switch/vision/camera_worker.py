@@ -68,6 +68,7 @@ def convert_mediapipe_result(
         return HandFrame(timestamp_ms=timestamp_ms, hands=[])
 
     raw_landmarks_list = mp_result.hand_landmarks
+    raw_world_list = getattr(mp_result, "hand_world_landmarks", None) or []
     raw_handedness_list = getattr(mp_result, "handedness", []) or []
 
     for idx, lm_list in enumerate(raw_landmarks_list):
@@ -78,14 +79,33 @@ def convert_mediapipe_result(
             raw_label = getattr(cat, "category_name", "Right")
             score = float(getattr(cat, "score", 1.0))
 
+        world_raw = raw_world_list[idx] if idx < len(raw_world_list) else None
+
         if from_mirrored_frame:
             label = "Right" if raw_label == "Left" else "Left"
             lms = [Landmark(float(p.x), float(p.y), float(p.z)) for p in lm_list]
+            world_lms = (
+                [Landmark(float(p.x), float(p.y), float(p.z)) for p in world_raw]
+                if world_raw
+                else None
+            )
         else:
             label = "Left" if raw_label == "Left" else "Right"
             lms = [Landmark(float(1.0 - p.x), float(p.y), float(p.z)) for p in lm_list]
+            world_lms = (
+                [Landmark(float(-p.x), float(p.y), float(p.z)) for p in world_raw]
+                if world_raw
+                else None
+            )
 
-        hands.append(DetectedHand(handedness=label, landmarks=lms, score=score))
+        hands.append(
+            DetectedHand(
+                handedness=label,
+                landmarks=lms,
+                score=score,
+                world_landmarks=world_lms,
+            )
+        )
 
     return HandFrame(timestamp_ms=timestamp_ms, hands=hands)
 

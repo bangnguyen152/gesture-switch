@@ -56,18 +56,22 @@ def _serialize_pose(pose: PoseTemplate | None) -> dict[str, Any] | None:
         "right_vec": pose.right_vec,
         "single_vec": pose.single_vec,
         "rel_wrist_vec": pose.rel_wrist_vec,
+        "space": pose.space,
     }
 
 
 def _deserialize_pose(pose: dict[str, Any] | None) -> PoseTemplate | None:
     if not isinstance(pose, dict) or "hand_mode" not in pose:
         return None
+    raw_space = pose.get("space", "screen_2d")
+    space = "world_3d" if raw_space == "world_3d" else "screen_2d"
     return PoseTemplate(
         hand_mode=HandMode(pose["hand_mode"]),
         left_vec=[float(v) for v in pose["left_vec"]] if pose.get("left_vec") is not None else None,
         right_vec=[float(v) for v in pose["right_vec"]] if pose.get("right_vec") is not None else None,
         single_vec=[float(v) for v in pose["single_vec"]] if pose.get("single_vec") is not None else None,
         rel_wrist_vec=[float(v) for v in pose["rel_wrist_vec"]] if pose.get("rel_wrist_vec") is not None else None,
+        space=space,
     )
 
 

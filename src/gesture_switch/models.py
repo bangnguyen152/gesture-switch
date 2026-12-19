@@ -45,6 +45,7 @@ class DetectedHand:
     handedness: Literal["Left", "Right"]
     landmarks: list[Landmark]
     score: float = 1.0
+    world_landmarks: list[Landmark] | None = None
 
 
 @dataclass(slots=True)
@@ -67,6 +68,7 @@ class PoseTemplate:
     right_vec: list[float] | None = None
     single_vec: list[float] | None = None
     rel_wrist_vec: list[float] | None = None
+    space: Literal["world_3d", "screen_2d"] = "screen_2d"
 
 
 @dataclass(slots=True)
