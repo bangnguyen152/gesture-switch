@@ -12,7 +12,7 @@ from typing import Any
 
 from PySide6.QtCore import QFileInfo, QObject, QTimer
 from PySide6.QtGui import QIcon
-from PySide6.QtWidgets import QApplication, QFileDialog, QFileIconProvider, QMessageBox
+from PySide6.QtWidgets import QApplication, QDialog, QFileDialog, QFileIconProvider, QMessageBox
 
 from gesture_switch.gestures.engine import GestureEngine
 from gesture_switch.models import (
@@ -625,11 +625,13 @@ class GestureSwitchApp(QObject):
 
     def open_update_dialog(self) -> None:
         dlg = UpdateDialog(
-            on_apply_update=self.apply_staged_update,
             cached_release=self._latest_release if (self._latest_release and self._latest_release.is_newer) else None,
             parent=self._settings_window,
         )
-        dlg.exec()
+        if dlg.exec() == QDialog.DialogCode.Accepted and dlg.staged_update_dir is not None:
+            staged = dlg.staged_update_dir
+            # Defer until after modal dialog loop unwinds completely so Qt exits cleanly
+            QTimer.singleShot(80, lambda s=staged: self.apply_staged_update(s))
 
     def apply_staged_update(self, staged_app_dir: Path) -> None:
         """Cleanly exit current portable EXE and hand off file swap + relaunch to updater script."""
@@ -653,6 +655,9 @@ class GestureSwitchApp(QObject):
             app = QApplication.instance()
             if app is not None:
                 app.quit()
+            # Safety net for frozen EXE: guarantee process terminates so Wait-Process never stalls
+            if getattr(sys, "frozen", False):
+                QTimer.singleShot(1500, lambda: os._exit(0))
 
     def shutdown(self) -> None:
         self._tick_timer.stop()

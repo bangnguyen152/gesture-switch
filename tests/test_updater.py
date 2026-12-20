@@ -12,6 +12,7 @@ from gesture_switch.updater import (
     ReleaseInfo,
     check_latest_release,
     extract_and_find_app_root,
+    is_dir_writable,
     is_newer_version,
     parse_version,
     select_portable_asset,
@@ -92,16 +93,20 @@ def test_extract_and_find_app_root_and_rejects_zip_slip(tmp_path: Path):
 
 
 def test_spawn_windows_self_updater_writes_safe_script(tmp_path: Path):
-    install_dir = tmp_path / "install"
-    staged_dir = tmp_path / "staged"
-    install_dir.mkdir()
-    staged_dir.mkdir()
+    import subprocess
+    import sys
+
+    install_dir = tmp_path / "Phần mềm của tôi" / "Gesture Switch"
+    staged_dir = tmp_path / "stage dir" / "GestureSwitch"
+    install_dir.mkdir(parents=True)
+    staged_dir.mkdir(parents=True)
     (staged_dir / "GestureSwitch.exe").write_bytes(b"new-exe")
+    assert is_dir_writable(install_dir) is True
 
-    launched_cmds: list[list[str]] = []
+    launched: list[tuple[list[str], dict]] = []
 
-    def fake_popen(cmd, **_kwargs):
-        launched_cmds.append(list(cmd))
+    def fake_popen(cmd, **kwargs):
+        launched.append((list(cmd), dict(kwargs)))
 
     script_path = spawn_windows_self_updater(
         install_dir=install_dir,
@@ -111,9 +116,46 @@ def test_spawn_windows_self_updater_writes_safe_script(tmp_path: Path):
         temp_root=tmp_path / "updater_tmp",
     )
     assert script_path.exists()
-    content = script_path.read_text(encoding="utf-8")
-    assert "Wait-Process" in content or "Get-Process" in content
+    raw_bytes = script_path.read_bytes()
+    # Must start with UTF-8 BOM for PowerShell 5.1 Vietnamese/Unicode path safety
+    assert raw_bytes.startswith(b"\xef\xbb\xbf")
+
+    content = script_path.read_text(encoding="utf-8-sig")
+    assert "Wait-Process" in content
+    assert "& robocopy.exe $src $dst" in content
+    assert "Start-Process -FilePath 'robocopy.exe'" not in content
+    assert "Unblock-File" in content
+    assert "Copy-Item" in content
     assert str(install_dir.resolve()) in content
     assert str(staged_dir.resolve()) in content
-    assert len(launched_cmds) == 1
-    assert str(script_path) in launched_cmds[0]
+
+    assert len(launched) == 1
+    cmd, kwargs = launched[0]
+    assert str(script_path) in cmd
+    if sys.platform == "win32":
+        flags = kwargs.get("creationflags", 0)
+        # Never combine mutually exclusive DETACHED_PROCESS + CREATE_NO_WINDOW
+        assert not ((flags & subprocess.DETACHED_PROCESS) and (flags & subprocess.CREATE_NO_WINDOW))
+
+
+def test_update_dialog_records_staged_dir_and_accepts_cleanly(qtbot, tmp_path: Path):
+    from PySide6.QtWidgets import QDialog
+    from gesture_switch.ui.update_dialog import UpdateDialog
+
+    release = ReleaseInfo(
+        version="9.9.9",
+        tag="v9.9.9",
+        notes="Test release",
+        asset_name="GestureSwitch-v9.9.9-windows.zip",
+        download_url="https://example.com/gs.zip",
+        asset_size=1024,
+        html_url="https://example.com/release",
+        is_newer=True,
+    )
+    dlg = UpdateDialog(cached_release=release)
+    qtbot.addWidget(dlg)
+    staged = tmp_path / "staged_app"
+    staged.mkdir()
+    dlg._on_download_finished(staged, None)
+    assert dlg.staged_update_dir == staged
+    assert dlg.result() == QDialog.DialogCode.Accepted

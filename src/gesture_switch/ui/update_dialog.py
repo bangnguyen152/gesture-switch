@@ -24,6 +24,7 @@ from gesture_switch.updater import (
     ReleaseInfo,
     UpdateCheckWorker,
     UpdateDownloadWorker,
+    is_dir_writable,
 )
 
 UPDATE_DIALOG_QSS = """
@@ -57,7 +58,7 @@ QPushButton[secondary="true"]:hover { background-color: #31405f; }
 class UpdateDialog(QDialog):
     def __init__(
         self,
-        on_apply_update: Callable[[Path], None],
+        on_apply_update: Callable[[Path], None] | None = None,
         cached_release: ReleaseInfo | None = None,
         parent=None,
     ) -> None:
@@ -67,6 +68,7 @@ class UpdateDialog(QDialog):
         self.setStyleSheet(UPDATE_DIALOG_QSS)
 
         self._on_apply_update = on_apply_update
+        self.staged_update_dir: Path | None = None
         self._release: ReleaseInfo | None = cached_release
         self._check_worker: UpdateCheckWorker | None = None
         self._dl_worker: UpdateDownloadWorker | None = None
@@ -192,6 +194,17 @@ class UpdateDialog(QDialog):
                 self._open_release_page()
             return
 
+        install_dir = Path(sys.executable).resolve().parent
+        if not is_dir_writable(install_dir):
+            QMessageBox.warning(
+                self,
+                "Thư mục không có quyền ghi",
+                f"Không thể tự ghi đè file trong thư mục:\n{install_dir}\n\n"
+                "Hãy di chuyển thư mục GestureSwitch ra ngoài Desktop/Documents (hoặc chạy bằng quyền Administrator), "
+                "hoặc tải bản mới trực tiếp từ GitHub.",
+            )
+            return
+
         self._update_btn.setEnabled(False)
         self._recheck_btn.setEnabled(False)
         self._close_btn.setText("Hủy tải")
@@ -229,8 +242,8 @@ class UpdateDialog(QDialog):
         self._progress.setValue(100)
         self._status_label.setStyleSheet("font-weight: 700; color: #34d399;")
         self._status_label.setText("🚀 Đã tải xong! Đang áp dụng bản mới và tự khởi động lại...")
+        self.staged_update_dir = staged_dir
         self.accept()
-        self._on_apply_update(staged_dir)
 
     def _open_release_page(self) -> None:
         url = (

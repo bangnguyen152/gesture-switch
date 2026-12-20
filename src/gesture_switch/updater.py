@@ -176,6 +176,18 @@ def extract_and_find_app_root(
     raise FileNotFoundError(f"Không tìm thấy {exe_name} trong gói cập nhật.")
 
 
+def is_dir_writable(directory: Path) -> bool:
+    """Return True if the current user can create/replace files in directory."""
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        probe = directory / f".gs_write_probe_{os.getpid()}.tmp"
+        probe.write_bytes(b"ok")
+        probe.unlink()
+        return True
+    except OSError:
+        return False
+
+
 def spawn_windows_self_updater(
     install_dir: Path,
     staged_app_dir: Path,
@@ -185,51 +197,104 @@ def spawn_windows_self_updater(
     launcher: Callable[..., object] = subprocess.Popen,
     temp_root: Path | None = None,
 ) -> Path:
-    """Write and spawn a detached PowerShell updater that replaces files once current EXE exits."""
+    """Write a UTF-8-BOM PowerShell updater safe for spaces/Unicode paths and spawn it detached."""
     work_dir = temp_root or (Path(tempfile.gettempdir()) / "GestureSwitch_update")
     work_dir.mkdir(parents=True, exist_ok=True)
     script_path = work_dir / "apply_update.ps1"
+    log_path = work_dir / "update.log"
 
     src_str = str(staged_app_dir.resolve()).replace("'", "''")
     dst_str = str(install_dir.resolve()).replace("'", "''")
     exe_str = str((install_dir.resolve() / exe_name)).replace("'", "''")
+    log_str = str(log_path.resolve()).replace("'", "''")
     stage_parent = str(staged_app_dir.resolve().parent).replace("'", "''")
     pid_val = int(wait_pid if wait_pid is not None else os.getpid())
     args_ps = ", ".join("'" + a.replace("'", "''") + "'" for a in relaunch_args)
     start_cmd = (
-        f"Start-Process -FilePath '{exe_str}' -ArgumentList @({args_ps}) -WorkingDirectory '{dst_str}'"
+        f"Start-Process -FilePath $exe -ArgumentList @({args_ps}) -WorkingDirectory $dst -PassThru -ErrorAction Stop"
         if args_ps
-        else f"Start-Process -FilePath '{exe_str}' -WorkingDirectory '{dst_str}'"
+        else "Start-Process -FilePath $exe -WorkingDirectory $dst -PassThru -ErrorAction Stop"
     )
 
-    script = f"""$ErrorActionPreference = 'SilentlyContinue'
+    script = f"""$ErrorActionPreference = 'Continue'
+$log = '{log_str}'
+function Log([string]$msg) {{
+    try {{ Add-Content -LiteralPath $log -Value ("[" + (Get-Date -Format 'HH:mm:ss') + "] " + $msg) -Encoding UTF8 }} catch {{}}
+}}
+Log "Start update for PID {pid_val}"
+
 $pidToWait = {pid_val}
 try {{
     $proc = Get-Process -Id $pidToWait -ErrorAction SilentlyContinue
-    if ($proc) {{ Wait-Process -Id $pidToWait -Timeout 25 }}
+    if ($proc) {{
+        Wait-Process -Id $pidToWait -Timeout 25 -ErrorAction SilentlyContinue
+    }}
 }} catch {{}}
-Start-Sleep -Milliseconds 400
+Start-Sleep -Milliseconds 500
 
 $src = '{src_str}'
 $dst = '{dst_str}'
-for ($attempt = 0; $attempt -lt 6; $attempt++) {{
-    $rc = (Start-Process -FilePath 'robocopy.exe' -ArgumentList @($src, $dst, '/E', '/IS', '/IT', '/R:3', '/W:1', '/NFL', '/NDL', '/NJH', '/NJS') -Wait -NoNewWindow -PassThru).ExitCode
-    if ($rc -lt 8) {{ break }}
-    Start-Sleep -Milliseconds 600
+$exe = '{exe_str}'
+
+# Remove Zone.Identifier marks on downloaded files so Windows Defender does not stall relaunch
+try {{
+    Get-ChildItem -LiteralPath $src -Recurse -File -ErrorAction SilentlyContinue | Unblock-File -ErrorAction SilentlyContinue
+}} catch {{}}
+
+$copied = $false
+for ($attempt = 1; $attempt -le 6; $attempt++) {{
+    & robocopy.exe $src $dst /E /IS /IT /R:3 /W:1 /NFL /NDL /NJH /NJS | Out-Null
+    $rc = $LASTEXITCODE
+    Log "robocopy attempt $attempt exit=$rc"
+    if ($rc -lt 8) {{
+        $copied = $true
+        break
+    }}
+    Start-Sleep -Milliseconds 700
 }}
 
-{start_cmd}
+if (-not $copied) {{
+    Log "Fallback to Copy-Item"
+    try {{
+        Copy-Item -Path (Join-Path $src '*') -Destination $dst -Recurse -Force -ErrorAction Stop
+        $copied = $true
+    }} catch {{
+        Log ("Copy-Item failed: " + $_.Exception.Message)
+    }}
+}}
 
-Start-Sleep -Seconds 2
-Remove-Item -LiteralPath '{stage_parent}' -Recurse -Force -ErrorAction SilentlyContinue
+$launched = $false
+for ($tryLaunch = 1; $tryLaunch -le 3; $tryLaunch++) {{
+    if (Test-Path -LiteralPath $exe) {{
+        try {{
+            $started = {start_cmd}
+            if ($started) {{
+                Log "Relaunched $exe (PID $($started.Id))"
+                $launched = $true
+                break
+            }}
+        }} catch {{
+            Log ("Relaunch attempt $tryLaunch failed: " + $_.Exception.Message)
+        }}
+    }} else {{
+        Log "EXE missing at $exe on attempt $tryLaunch"
+    }}
+    Start-Sleep -Seconds 2
+}}
+
+if ($launched) {{
+    Start-Sleep -Seconds 2
+    Remove-Item -LiteralPath '{stage_parent}' -Recurse -Force -ErrorAction SilentlyContinue
+}}
 """
-    script_path.write_text(script, encoding="utf-8")
+    # UTF-8 with BOM is required so Windows PowerShell 5.1 reads Vietnamese/Unicode paths accurately
+    script_path.write_text(script, encoding="utf-8-sig")
 
     flags = 0
     if sys.platform == "win32":
+        # Never combine DETACHED_PROCESS with CREATE_NO_WINDOW (mutually exclusive on Win32)
         flags = (
-            subprocess.DETACHED_PROCESS
-            | subprocess.CREATE_NEW_PROCESS_GROUP
+            subprocess.CREATE_NEW_PROCESS_GROUP
             | getattr(subprocess, "CREATE_NO_WINDOW", 0)
         )
     cmd = [
