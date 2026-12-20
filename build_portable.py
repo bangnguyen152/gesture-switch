@@ -64,19 +64,30 @@ def prepare_model_for_bundle() -> Path | None:
     return None
 
 
-def _pick_dist_dir() -> Path:
-    default_dir = ROOT / "dist"
-    target = default_dir / "GestureSwitch"
-    if target.exists():
-        # Probe if a running GestureSwitch.exe is holding DLLs locked
-        probe = target / "_internal" / "cv2" / "cv2.pyd"
+def _is_dist_locked(dist_dir: Path) -> bool:
+    target = dist_dir / "GestureSwitch"
+    if not target.exists():
+        return False
+    for probe in (
+        target / "GestureSwitch.exe",
+        target / "_internal" / "cv2" / "cv2.pyd",
+        target / "_internal" / "python312.dll",
+    ):
         if probe.exists():
             try:
                 with open(probe, "r+b"):
                     pass
             except OSError:
-                return ROOT / "dist-portable"
-    return default_dir
+                return True
+    return False
+
+
+def _pick_dist_dir() -> Path:
+    for name in ("dist-v0.2.0", "dist", "dist-portable", "dist-v0.2.0-new"):
+        cand = ROOT / name
+        if not _is_dist_locked(cand):
+            return cand
+    return ROOT / "dist-v0.2.0-alt"
 
 
 def main() -> int:

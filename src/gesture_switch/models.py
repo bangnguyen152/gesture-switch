@@ -39,15 +39,40 @@ class CameraPowerMode(str, Enum):
 
 class PresetGesture(str, Enum):
     POINTING_UP = "pointing_up"
+    POINT_LEFT = "point_left"
+    POINT_RIGHT = "point_right"
     PEACE = "peace"
+    TWO_CLOSED = "two_closed"
     THREE_FINGERS = "three_fingers"
     FOUR_FINGERS = "four_fingers"
     OPEN_PALM = "open_palm"
     FIST = "fist"
     THUMBS_UP = "thumbs_up"
+    THUMBS_DOWN = "thumbs_down"
     OK_SIGN = "ok_sign"
+    PINCH = "pinch"
     ROCK_ON = "rock_on"
+    LOVE_YOU = "love_you"
     SHAKA = "shaka"
+    L_SHAPE = "l_shape"
+    PINKY_UP = "pinky_up"
+    VULCAN = "vulcan"
+    ITALIAN_PINCH = "italian_pinch"
+
+
+class SystemActionKind(str, Enum):
+    MEDIA_PLAY_PAUSE = "media_play_pause"
+    MEDIA_NEXT = "media_next"
+    MEDIA_PREV = "media_prev"
+    VOLUME_MUTE = "volume_mute"
+    VOLUME_UP = "volume_up"
+    VOLUME_DOWN = "volume_down"
+    TAB_NEXT = "tab_next"
+    TAB_PREV = "tab_prev"
+    CLOSE_TAB = "close_tab"
+    SHOW_DESKTOP = "show_desktop"
+    LOCK_SCREEN = "lock_screen"
+    CUSTOM_HOTKEY = "custom_hotkey"
 
 
 @dataclass(slots=True)
@@ -81,6 +106,8 @@ class AppTarget:
     launch_args: list[str] = field(default_factory=list)
     profile_name: str = ""
     profile_dir: str = ""
+    system_action: SystemActionKind | None = None
+    custom_hotkey: str = ""
 
 
 @dataclass(slots=True)
@@ -136,12 +163,16 @@ class GeneralSettings:
     camera_power_mode: CameraPowerMode = CameraPowerMode.BALANCED
     motion_gate_enabled: bool = True
     camera_idle_sleep_minutes: int = 0
+    roi_enabled: bool = False
+    detection_roi: list[float] = field(default_factory=lambda: [0.15, 0.10, 0.85, 0.85])
     pose_sensitivity: float = 0.78
     pose_hold_seconds: float = 0.5
     switch_hold_seconds: float = 0.35
     boundary_mode: BoundaryMode = BoundaryMode.WRAP
     show_hud: bool = True
     hud_effect_style: HudEffectStyle = HudEffectStyle.APPLE_GLOW
+    sound_feedback_enabled: bool = True
+    auto_pause_on_meeting: bool = True
     pause_hotkey: str = "Ctrl+Alt+G"
     start_with_windows: bool = False
 

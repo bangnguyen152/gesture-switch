@@ -74,7 +74,7 @@ def _make_custom_fingers(
 
 
 def test_preset_classifier_distinguishes_all_10_iconic_gestures():
-    assert len(PRESET_META) == 10
+    assert len(PRESET_META) >= 10
     cases = [
         (PresetGesture.POINTING_UP, _make_custom_fingers(index_up=True)),
         (PresetGesture.PEACE, make_peace_sign()),

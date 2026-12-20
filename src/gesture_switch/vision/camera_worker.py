@@ -13,6 +13,7 @@ import cv2
 import numpy as np
 from PySide6.QtCore import QThread, Signal
 
+from gesture_switch.gestures.features import palm_center
 from gesture_switch.models import CameraPowerMode, DetectedHand, HandFrame, Landmark
 from gesture_switch.vision.model_downloader import ensure_hand_landmarker_model
 
@@ -34,10 +35,40 @@ def fps_for_power_mode(mode: CameraPowerMode) -> float:
     }[mode]
 
 
-def compute_frame_motion_score(frame_a: np.ndarray, frame_b: np.ndarray) -> float:
-    """Ultra-fast (<0.1ms) motion score on tiny 64x36 subsampled frames."""
-    ta = cv2.resize(frame_a, (64, 36), interpolation=cv2.INTER_NEAREST)
-    tb = cv2.resize(frame_b, (64, 36), interpolation=cv2.INTER_NEAREST)
+def filter_hands_in_roi(
+    hands: Sequence[DetectedHand],
+    roi: tuple[float, float, float, float],
+) -> list[DetectedHand]:
+    """Keep only hands whose mirrored palm center falls inside the normalized ROI [x1, y1, x2, y2]."""
+    x1, y1, x2, y2 = roi
+    kept: list[DetectedHand] = []
+    for hand in hands:
+        if not hand.landmarks:
+            continue
+        cx, cy = palm_center(hand.landmarks)
+        if x1 <= cx <= x2 and y1 <= cy <= y2:
+            kept.append(hand)
+    return kept
+
+
+def compute_frame_motion_score(
+    frame_a: np.ndarray,
+    frame_b: np.ndarray,
+    roi_raw: tuple[float, float, float, float] | None = None,
+) -> float:
+    """Ultra-fast (<0.1ms) motion score on tiny 64x36 subsampled frames (optionally cropped to raw ROI)."""
+    sub_a = frame_a
+    sub_b = frame_b
+    if roi_raw is not None:
+        h, w = frame_a.shape[:2]
+        x1 = max(0, min(w - 2, int(round(roi_raw[0] * w))))
+        y1 = max(0, min(h - 2, int(round(roi_raw[1] * h))))
+        x2 = max(x1 + 2, min(w, int(round(roi_raw[2] * w))))
+        y2 = max(y1 + 2, min(h, int(round(roi_raw[3] * h))))
+        sub_a = frame_a[y1:y2, x1:x2]
+        sub_b = frame_b[y1:y2, x1:x2]
+    ta = cv2.resize(sub_a, (64, 36), interpolation=cv2.INTER_NEAREST)
+    tb = cv2.resize(sub_b, (64, 36), interpolation=cv2.INTER_NEAREST)
     return float(np.mean(np.abs(ta.astype(np.int16) - tb.astype(np.int16))))
 
 
@@ -256,6 +287,8 @@ class CameraWorker(QThread):
         power_mode: CameraPowerMode = CameraPowerMode.BALANCED,
         motion_gate_enabled: bool = True,
         idle_sleep_seconds: float = 0.0,
+        roi_enabled: bool = False,
+        detection_roi: Sequence[float] = (0.15, 0.10, 0.85, 0.85),
         parent=None,
     ) -> None:
         super().__init__(parent)
@@ -267,6 +300,8 @@ class CameraWorker(QThread):
         self._power_mode = power_mode
         self._motion_gate_enabled = bool(motion_gate_enabled)
         self._idle_sleep_seconds = max(0.0, float(idle_sleep_seconds))
+        self._roi_enabled = bool(roi_enabled)
+        self._detection_roi: tuple[float, float, float, float] = self._clamp_roi(detection_roi)
 
         self._lock = threading.Lock()
         self._wake_event = threading.Event()
@@ -280,6 +315,22 @@ class CameraWorker(QThread):
         # Single-slot coalescing buffer so Qt GUI never builds up stale frame lag
         self._latest_preview: tuple[np.ndarray, HandFrame] | None = None
         self._preview_signal_pending = False
+
+    @staticmethod
+    def _clamp_roi(roi: Sequence[float]) -> tuple[float, float, float, float]:
+        if len(roi) != 4:
+            return (0.15, 0.10, 0.85, 0.85)
+        x1 = max(0.0, min(0.85, float(roi[0])))
+        y1 = max(0.0, min(0.85, float(roi[1])))
+        x2 = max(x1 + 0.15, min(1.0, float(roi[2])))
+        y2 = max(y1 + 0.15, min(1.0, float(roi[3])))
+        return (x1, y1, x2, y2)
+
+    def set_roi(self, enabled: bool, roi: Sequence[float]) -> None:
+        with self._lock:
+            self._roi_enabled = bool(enabled)
+            self._detection_roi = self._clamp_roi(roi)
+        self._wake_event.set()
 
     def set_power_settings(
         self,
@@ -389,6 +440,8 @@ class CameraWorker(QThread):
                     power_mode = self._power_mode
                     motion_gate = self._motion_gate_enabled
                     idle_sleep_s = self._idle_sleep_seconds
+                    roi_enabled = self._roi_enabled
+                    roi = self._detection_roi
                     self._reopen_requested = False
 
                 target_fps = (
@@ -477,10 +530,12 @@ class CameraWorker(QThread):
                 last_ts_ms = ts_ms
 
                 # Motion-gated AI cooling: skip heavy MediaPipe neural network when no hand
-                # was present and the frame is virtually unchanged (~75-85% CPU savings, <40ms wake!)
+                # was present and the frame (or active ROI) is virtually unchanged.
                 skip_inference = False
                 if motion_gate and not last_had_hand and prev_thumb_bgr is not None:
-                    motion = compute_frame_motion_score(prev_thumb_bgr, raw_bgr)
+                    # Convert mirrored ROI [x1, y1, x2, y2] to raw unmirrored frame coordinates
+                    roi_raw = (1.0 - roi[2], roi[1], 1.0 - roi[0], roi[3]) if roi_enabled else None
+                    motion = compute_frame_motion_score(prev_thumb_bgr, raw_bgr, roi_raw=roi_raw)
                     if motion < MOTION_GATE_THRESHOLD:
                         skip_inference = True
 
@@ -519,11 +574,20 @@ class CameraWorker(QThread):
                         mp_result, timestamp_ms=ts_ms, from_mirrored_frame=False
                     )
 
-                last_had_hand = bool(hand_frame.hands)
+                engine_frame = (
+                    HandFrame(
+                        timestamp_ms=ts_ms,
+                        hands=filter_hands_in_roi(hand_frame.hands, roi),
+                    )
+                    if roi_enabled
+                    else hand_frame
+                )
+
+                last_had_hand = bool(engine_frame.hands)
                 if last_had_hand:
                     last_activity_t = time.monotonic()
 
-                self.hand_frame_ready.emit(hand_frame)
+                self.hand_frame_ready.emit(engine_frame)
 
                 if preview:
                     prev_bgr = _downscale_if_wider(raw_bgr, PREVIEW_MAX_WIDTH)

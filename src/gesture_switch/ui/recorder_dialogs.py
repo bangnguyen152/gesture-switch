@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
     QFileDialog,
+    QFrame,
     QGridLayout,
     QHBoxLayout,
     QLabel,
@@ -20,6 +21,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QProgressBar,
     QPushButton,
+    QScrollArea,
     QTabWidget,
     QVBoxLayout,
     QWidget,
@@ -44,8 +46,14 @@ from gesture_switch.models import (
     PresetGesture,
     SwitchAction,
     SwitchPoseBinding,
+    SystemActionKind,
 )
 from gesture_switch.ui.preview_widget import CameraPreviewWidget
+from gesture_switch.windows.system_actions import (
+    SYSTEM_ACTION_META,
+    parse_shortcut_combo,
+    system_action_display_label,
+)
 from gesture_switch.windows.window_manager import target_from_file_path
 
 
@@ -99,6 +107,13 @@ QPushButton[presetSelected="true"] {
 QPushButton[presetLive="true"] {
     border: 2px solid #34d399; background-color: #13382e;
 }
+QPushButton[presetUsed="true"] {
+    border: 1.5px solid #b45309; background-color: #241e18; color: #fde68a;
+}
+QScrollArea { background: transparent; border: none; }
+QScrollBar:vertical { width: 8px; background: transparent; }
+QScrollBar::handle:vertical { background: #334155; border-radius: 4px; min-height: 24px; }
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0px; }
 QProgressBar {
     background-color: #1c2233; border: 1px solid #2e3852; border-radius: 6px;
     text-align: center; color: #f8fafc; height: 18px;
@@ -107,33 +122,64 @@ QProgressBar::chunk { background-color: #34d399; border-radius: 5px; }
 """
 
 
+def _collect_used_presets(
+    existing_bindings: Sequence[AppBinding],
+    extra_named_poses: Sequence[tuple[str, PoseTemplate | None]],
+) -> dict[PresetGesture, str]:
+    used: dict[PresetGesture, str] = {}
+    for label, pose in extra_named_poses:
+        if pose is not None and pose.preset is not None and pose.preset not in used:
+            used[pose.preset] = label
+    for b in existing_bindings:
+        if b.pose.preset is not None and b.pose.preset not in used:
+            used[b.pose.preset] = b.name
+    return used
+
+
 class PresetGridWidget(QWidget):
-    """2x5 clickable grid of 10 unmistakable 3D gestures with live webcam detection highlight."""
+    """Scrollable 2x10 clickable grid of 20 iconic 3D gestures with live highlight & used badges."""
 
     def __init__(
         self,
         on_selected: Callable[[PresetGesture], None],
         initial_preset: PresetGesture | None = None,
+        used_presets: dict[PresetGesture, str] | None = None,
         parent=None,
     ) -> None:
         super().__init__(parent)
         self._on_selected = on_selected
         self._selected: PresetGesture | None = initial_preset
         self._live_detected: PresetGesture | None = None
+        self._used_presets: dict[PresetGesture, str] = dict(used_presets or {})
         self._buttons: dict[PresetGesture, QPushButton] = {}
 
-        grid = QGridLayout(self)
-        grid.setContentsMargins(4, 4, 4, 4)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+
+        content = QWidget()
+        grid = QGridLayout(content)
+        grid.setContentsMargins(4, 4, 6, 4)
         grid.setSpacing(7)
 
         for idx, meta in enumerate(PRESET_META):
-            btn = QPushButton(f"{meta.emoji}  {meta.name}\n     {meta.hint}")
+            used_by = self._used_presets.get(meta.preset)
+            if used_by:
+                short_used = used_by if len(used_by) <= 22 else f"{used_by[:20]}…"
+                text = f"{meta.emoji}  {meta.name}\n     {meta.hint}\n     • Đang dùng: {short_used}"
+            else:
+                text = f"{meta.emoji}  {meta.name}\n     {meta.hint}"
+            btn = QPushButton(text)
             btn.setProperty("presetTile", True)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.clicked.connect(lambda _=False, p=meta.preset: self.select_preset(p))
             self._buttons[meta.preset] = btn
             grid.addWidget(btn, idx // 2, idx % 2)
 
+        scroll.setWidget(content)
+        outer.addWidget(scroll)
         self._refresh_styles()
 
     @property
@@ -153,8 +199,12 @@ class PresetGridWidget(QWidget):
 
     def _refresh_styles(self) -> None:
         for preset, btn in self._buttons.items():
-            btn.setProperty("presetSelected", preset == self._selected)
-            btn.setProperty("presetLive", preset == self._live_detected and preset != self._selected)
+            is_sel = preset == self._selected
+            is_live = preset == self._live_detected and not is_sel
+            is_used = preset in self._used_presets and not is_sel and not is_live
+            btn.setProperty("presetSelected", is_sel)
+            btn.setProperty("presetLive", is_live)
+            btn.setProperty("presetUsed", is_used)
             btn.style().unpolish(btn)
             btn.style().polish(btn)
 
@@ -185,11 +235,13 @@ class PoseRecorderDialog(QDialog):
         initial_binding: AppBinding | None = None,
         extra_named_poses: Sequence[tuple[str, PoseTemplate | None]] = (),
         browser_profiles: list[AppTarget] | None = None,
+        roi_enabled: bool = False,
+        detection_roi: Sequence[float] = (0.15, 0.10, 0.85, 0.85),
         parent=None,
     ) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Gán cử chỉ mở ứng dụng")
-        self.setMinimumSize(860, 560)
+        self.setWindowTitle("Gán cử chỉ mở ứng dụng / Lệnh nhanh")
+        self.setMinimumSize(920, 600)
         self.setStyleSheet(DIALOG_DARK_QSS)
 
         self._existing_bindings = [
@@ -198,6 +250,8 @@ class PoseRecorderDialog(QDialog):
             if initial_binding is None or b.id != initial_binding.id
         ]
         self._extra_named_poses = list(extra_named_poses)
+        self._roi_enabled = bool(roi_enabled)
+        self._detection_roi = list(detection_roi)
         self._on_live_trigger_pause = on_live_trigger_pause
         self._paused_live = False
         self._initial_binding = initial_binding
@@ -240,7 +294,7 @@ class PoseRecorderDialog(QDialog):
 
         # Left column: App picker + Name + Hand Mode
         left = QVBoxLayout()
-        left.addWidget(QLabel("1. Chọn ứng dụng hoặc Profile trình duyệt:"))
+        left.addWidget(QLabel("1. Chọn Ứng dụng, Profile trình duyệt hoặc Lệnh nhanh:"))
 
         tabs = QTabWidget()
         self._running_list = QListWidget()
@@ -263,7 +317,42 @@ class PoseRecorderDialog(QDialog):
             empty_item.setFlags(Qt.ItemFlag.NoItemFlags)
             self._profiles_list.addItem(empty_item)
         self._profiles_list.itemClicked.connect(self._on_app_item_clicked)
-        tabs.addTab(self._profiles_list, "🌐 Profile trình duyệt")
+        tabs.addTab(self._profiles_list, "🌐 Profile")
+
+        # Tab 2: System Commands & Custom Hotkeys
+        sys_page = QWidget()
+        sys_layout = QVBoxLayout(sys_page)
+        sys_layout.setContentsMargins(6, 6, 6, 6)
+        sys_layout.setSpacing(6)
+        self._sys_list = QListWidget()
+        for meta in SYSTEM_ACTION_META:
+            target = AppTarget(
+                display_name=f"{meta.emoji} {meta.label}",
+                exe_path="",
+                process_name="Lệnh hệ thống",
+                system_action=meta.kind,
+            )
+            item = QListWidgetItem(f"{meta.emoji}  {meta.label}  —  {meta.hint}")
+            item.setData(Qt.ItemDataRole.UserRole, target)
+            self._sys_list.addItem(item)
+        self._sys_list.itemClicked.connect(self._on_app_item_clicked)
+        sys_layout.addWidget(self._sys_list, 1)
+
+        hk_row = QHBoxLayout()
+        self._custom_hotkey_edit = QLineEdit()
+        self._custom_hotkey_edit.setPlaceholderText("Phím tắt tùy chọn (vd: Ctrl+Shift+M, Win+V)")
+        if (
+            self._selected_target
+            and self._selected_target.system_action == SystemActionKind.CUSTOM_HOTKEY
+        ):
+            self._custom_hotkey_edit.setText(self._selected_target.custom_hotkey)
+        hk_btn = QPushButton("Gán phím tắt")
+        hk_btn.setProperty("secondary", True)
+        hk_btn.clicked.connect(self._apply_custom_hotkey)
+        hk_row.addWidget(self._custom_hotkey_edit, 1)
+        hk_row.addWidget(hk_btn)
+        sys_layout.addLayout(hk_row)
+        tabs.addTab(sys_page, "⚡ Lệnh nhanh")
 
         self._start_list = QListWidget()
         for app in start_menu_apps:
@@ -273,6 +362,9 @@ class PoseRecorderDialog(QDialog):
         self._start_list.itemClicked.connect(self._on_app_item_clicked)
         tabs.addTab(self._start_list, "Start Menu")
 
+        if self._selected_target and self._selected_target.system_action is not None:
+            tabs.setCurrentIndex(2)
+
         browse_btn = QPushButton("Duyệt file .exe / .lnk...")
         browse_btn.setProperty("secondary", True)
         browse_btn.clicked.connect(self._browse_exe)
@@ -281,9 +373,9 @@ class PoseRecorderDialog(QDialog):
         left.addWidget(browse_btn)
 
         self._selected_app_label = QLabel(
-            f"Đã chọn: {self._selected_target.display_name} ({self._selected_target.exe_path})"
+            self._format_selected_target(self._selected_target)
             if self._selected_target
-            else "Chưa chọn ứng dụng"
+            else "Chưa chọn ứng dụng hoặc lệnh"
         )
         self._selected_app_label.setWordWrap(True)
         left.addWidget(self._selected_app_label)
@@ -322,9 +414,11 @@ class PoseRecorderDialog(QDialog):
         hint_lbl.setWordWrap(True)
         preset_layout.addWidget(hint_lbl)
 
+        used_presets = _collect_used_presets(self._existing_bindings, self._extra_named_poses)
         self._preset_grid = PresetGridWidget(
             on_selected=self._on_preset_selected,
             initial_preset=self._initial_preset,
+            used_presets=used_presets,
         )
         preset_layout.addWidget(self._preset_grid, 1)
 
@@ -332,12 +426,13 @@ class PoseRecorderDialog(QDialog):
         self._live_preset_label.setStyleSheet("color: #34d399; font-weight: 600;")
         preset_layout.addWidget(self._live_preset_label)
 
-        self._mode_tabs.addTab(preset_page, "⚡ Cử chỉ chuẩn (Nhanh & Nhạy)")
+        self._mode_tabs.addTab(preset_page, "⚡ 20 Cử chỉ chuẩn (Nhạy nhất)")
 
         # Tab 1: Custom 3D Pose Recorder
         custom_page = QWidget()
         custom_layout = QVBoxLayout(custom_page)
         self._preview = CameraPreviewWidget()
+        self._preview.set_roi(self._roi_enabled, self._detection_roi, editable=False)
         custom_layout.addWidget(self._preview, 1)
 
         self._progress = QProgressBar()
@@ -414,14 +509,42 @@ class PoseRecorderDialog(QDialog):
             return
         self._set_target(target_from_file_path(file_path))
 
+    @staticmethod
+    def _format_selected_target(target: AppTarget) -> str:
+        if target.system_action is not None:
+            return f"Đã chọn lệnh: {system_action_display_label(target.system_action, target.custom_hotkey)}"
+        extra = f"  [Profile: {target.profile_name}]" if target.profile_name else ""
+        return f"Đã chọn: {target.display_name}{extra}\n{target.exe_path}"
+
+    def _apply_custom_hotkey(self) -> None:
+        raw = self._custom_hotkey_edit.text().strip()
+        if not raw or parse_shortcut_combo(raw) is None:
+            QMessageBox.warning(
+                self,
+                "Phím tắt chưa hợp lệ",
+                "Hãy nhập tổ hợp phím hợp lệ, ví dụ: Ctrl+Shift+M, Alt+F4, Win+V hoặc F11.",
+            )
+            return
+        self._set_target(
+            AppTarget(
+                display_name=f"⌨️ Phím tắt: {raw}",
+                exe_path="",
+                process_name="Phím tắt",
+                system_action=SystemActionKind.CUSTOM_HOTKEY,
+                custom_hotkey=raw,
+            )
+        )
+
     def _set_target(self, target: AppTarget) -> None:
         self._selected_target = target
-        extra = f"  [Profile: {target.profile_name}]" if target.profile_name else ""
-        self._selected_app_label.setText(
-            f"Đã chọn: {target.display_name}{extra}\n{target.exe_path}"
-        )
+        self._selected_app_label.setText(self._format_selected_target(target))
         if not self._name_edit.text().strip():
-            self._name_edit.setText(f"Mở {target.display_name}")
+            default_name = (
+                target.display_name
+                if target.system_action is not None
+                else f"Mở {target.display_name}"
+            )
+            self._name_edit.setText(default_name)
         self._refresh_save_enabled()
 
     def _on_preset_selected(self, preset: PresetGesture) -> None:
@@ -575,6 +698,8 @@ class SwitchPoseRecorderDialog(QDialog):
         extra_named_poses: Sequence[tuple[str, PoseTemplate | None]],
         on_live_trigger_pause: Callable[[bool], None],
         initial_pose: SwitchPoseBinding | None = None,
+        roi_enabled: bool = False,
+        detection_roi: Sequence[float] = (0.15, 0.10, 0.85, 0.85),
         parent=None,
     ) -> None:
         super().__init__(parent)
@@ -584,12 +709,14 @@ class SwitchPoseRecorderDialog(QDialog):
             else "Sang app bên phải (→)"
         )
         self.setWindowTitle(f"Cử chỉ chuyển app — {title_action}")
-        self.setMinimumSize(580, 520)
+        self.setMinimumSize(620, 560)
         self.setStyleSheet(DIALOG_DARK_QSS)
 
         self._action = action
         self._existing_bindings = list(existing_bindings)
         self._extra_named_poses = list(extra_named_poses)
+        self._roi_enabled = bool(roi_enabled)
+        self._detection_roi = list(detection_roi)
         self._on_live_trigger_pause = on_live_trigger_pause
         self._paused_live = False
         self._recorded_pose: PoseTemplate | None = (
@@ -646,20 +773,23 @@ class SwitchPoseRecorderDialog(QDialog):
         # Tab 0: 1-click presets
         preset_page = QWidget()
         p_layout = QVBoxLayout(preset_page)
+        used_presets = _collect_used_presets(self._existing_bindings, self._extra_named_poses)
         self._preset_grid = PresetGridWidget(
             on_selected=lambda _p: self._refresh_save_enabled(),
             initial_preset=self._initial_preset,
+            used_presets=used_presets,
         )
         p_layout.addWidget(self._preset_grid, 1)
         self._live_preset_label = QLabel("Camera đang thấy: —")
         self._live_preset_label.setStyleSheet("color: #34d399; font-weight: 600;")
         p_layout.addWidget(self._live_preset_label)
-        self._mode_tabs.addTab(preset_page, "⚡ Cử chỉ chuẩn (Nhanh & Nhạy)")
+        self._mode_tabs.addTab(preset_page, "⚡ 20 Cử chỉ chuẩn (Nhạy nhất)")
 
         # Tab 1: Custom 3D
         custom_page = QWidget()
         c_layout = QVBoxLayout(custom_page)
         self._preview = CameraPreviewWidget()
+        self._preview.set_roi(self._roi_enabled, self._detection_roi, editable=False)
         c_layout.addWidget(self._preview, 1)
 
         self._progress = QProgressBar()

@@ -12,7 +12,7 @@ from typing import Any
 
 from PySide6.QtCore import QFileInfo, QObject, QTimer
 from PySide6.QtGui import QIcon
-from PySide6.QtWidgets import QApplication, QFileIconProvider
+from PySide6.QtWidgets import QApplication, QFileDialog, QFileIconProvider, QMessageBox
 
 from gesture_switch.gestures.engine import GestureEngine
 from gesture_switch.models import (
@@ -32,6 +32,13 @@ from gesture_switch.ui.settings_window import SettingsWindow
 from gesture_switch.ui.tray_app import GlobalHotkeyFilter, SystemTrayController
 from gesture_switch.vision.camera_worker import CameraWorker, list_available_cameras
 from gesture_switch.windows.switcher_session import SwitcherSession
+from gesture_switch.windows.system_actions import (
+    create_desktop_shortcut,
+    execute_system_action,
+    is_foreground_fullscreen_or_meeting,
+    play_tactile_chime,
+    system_action_display_label,
+)
 from gesture_switch.windows.window_manager import WindowManager
 
 
@@ -102,6 +109,8 @@ class GestureSwitchApp(QObject):
             power_mode=self._config.settings.camera_power_mode,
             motion_gate_enabled=self._config.settings.motion_gate_enabled,
             idle_sleep_seconds=self._config.settings.camera_idle_sleep_minutes * 60.0,
+            roi_enabled=self._config.settings.roi_enabled,
+            detection_roi=self._config.settings.detection_roi,
         )
         self._on_release_mutex = on_release_mutex
         self._on_spawn_relaunch = on_spawn_relaunch or _default_spawn_relaunch
@@ -110,6 +119,8 @@ class GestureSwitchApp(QObject):
         self._icon_provider = QFileIconProvider()
         self._icon_cache: dict[str, QIcon] = {}
         self._paused = False
+        self._manual_paused = False
+        self._auto_paused_reason: str | None = None
         self._last_status_text = ""
         self._active_recorder: PoseRecorderDialog | SwitchPoseRecorderDialog | None = None
 
@@ -125,6 +136,9 @@ class GestureSwitchApp(QObject):
             on_preview_hud=self._hud.show_effect_preview,
             on_refresh_cameras=self.refresh_cameras,
             on_reboot_app=lambda: self.reboot_app(show_settings=True),
+            on_export_config=self.export_config,
+            on_import_config=self.import_config,
+            on_create_shortcut=self.create_desktop_shortcut_action,
             available_cameras=list_available_cameras(),
         )
 
@@ -151,6 +165,10 @@ class GestureSwitchApp(QObject):
         self._tick_timer.setInterval(100)
         self._tick_timer.timeout.connect(self._on_switcher_tick)
 
+        self._auto_pause_timer = QTimer(self)
+        self._auto_pause_timer.setInterval(1500)
+        self._auto_pause_timer.timeout.connect(self._check_auto_pause)
+
         self._camera.hand_frame_ready.connect(self._on_hand_frame)
         self._camera.preview_available.connect(self._on_preview_available)
         self._camera.status_changed.connect(self._on_camera_status)
@@ -159,6 +177,7 @@ class GestureSwitchApp(QObject):
         if self._tray is not None:
             self._tray.show()
         self._tick_timer.start()
+        self._auto_pause_timer.start()
         self._camera.start()
         if show_settings:
             self.show_settings()
@@ -186,6 +205,8 @@ class GestureSwitchApp(QObject):
         if getattr(self, "_camera_sleeping", False):
             self._camera_sleeping = False
             self._paused = False
+            self._manual_paused = False
+            self._auto_paused_reason = None
             if hasattr(self._camera, "reconnect_now"):
                 self._camera.reconnect_now()
             else:
@@ -196,6 +217,8 @@ class GestureSwitchApp(QObject):
             return
 
         self._paused = not self._paused
+        self._manual_paused = self._paused
+        self._auto_paused_reason = None
         self._camera.set_paused(self._paused)
         if self._paused:
             self._engine.set_live_trigger_enabled(False)
@@ -207,6 +230,39 @@ class GestureSwitchApp(QObject):
             self._engine.set_live_trigger_enabled(self._active_recorder is None)
             if self._config.settings.show_hud:
                 self._hud.show_action_toast("Đã bật lại Camera", duration_ms=1000)
+
+    def _check_auto_pause(self) -> None:
+        if (
+            not self._config.settings.auto_pause_on_meeting
+            or self._manual_paused
+            or self._active_recorder is not None
+            or self._settings_window.isVisible()
+        ):
+            if self._auto_paused_reason is not None and not self._manual_paused:
+                self._auto_paused_reason = None
+                self._paused = False
+                self._camera.set_paused(False)
+                self._engine.set_live_trigger_enabled(self._active_recorder is None)
+            return
+
+        busy, reason = is_foreground_fullscreen_or_meeting(os.getpid())
+        if busy and self._auto_paused_reason is None:
+            self._auto_paused_reason = reason or "Họp / Game"
+            self._paused = True
+            self._camera.set_paused(True)
+            self._engine.set_live_trigger_enabled(False)
+            self._switcher.cancel()
+            if self._config.settings.show_hud:
+                self._hud.show_action_toast(
+                    f"🎥 Tự nhả camera cho {self._auto_paused_reason}", duration_ms=1800
+                )
+        elif not busy and self._auto_paused_reason is not None:
+            self._auto_paused_reason = None
+            self._paused = False
+            self._camera.set_paused(False)
+            self._engine.set_live_trigger_enabled(self._active_recorder is None)
+            if self._config.settings.show_hud:
+                self._hud.show_action_toast("▶ Tự bật lại Camera", duration_ms=1200)
 
     def _on_camera_status(self, status: str, message: str) -> None:
         was_sleeping = getattr(self, "_camera_sleeping", False)
@@ -229,10 +285,14 @@ class GestureSwitchApp(QObject):
             now_ms = int(time.monotonic() * 1000)
             if update.event.kind == "switch_left":
                 state = self._switcher.step(SwitchAction.SWITCH_LEFT, now_ms)
+                if self._config.settings.sound_feedback_enabled:
+                    play_tactile_chime()
                 if self._config.settings.show_hud:
                     self._hud.show_switcher(state, self._get_exe_icon, direction=-1)
             elif update.event.kind == "switch_right":
                 state = self._switcher.step(SwitchAction.SWITCH_RIGHT, now_ms)
+                if self._config.settings.sound_feedback_enabled:
+                    play_tactile_chime()
                 if self._config.settings.show_hud:
                     self._hud.show_switcher(state, self._get_exe_icon, direction=1)
             elif update.event.kind == "launch_app" and update.event.binding_id:
@@ -241,18 +301,34 @@ class GestureSwitchApp(QObject):
                     None,
                 )
                 if binding is not None:
-                    res = self._wm.focus_or_launch(binding.target)
-                    if self._config.settings.show_hud:
-                        if res == "focused":
-                            msg = f"Đã chuyển sang {binding.target.display_name}"
-                        elif res == "launched":
-                            msg = f"Đang mở {binding.target.display_name}"
-                        else:
-                            msg = f"Không mở được {binding.target.display_name}"
-                        self._hud.show_action_toast(
-                            msg,
-                            icon=self._get_exe_icon(binding.target.exe_path),
+                    if binding.target.system_action is not None:
+                        ok = execute_system_action(
+                            binding.target.system_action,
+                            binding.target.custom_hotkey,
                         )
+                        if ok and self._config.settings.sound_feedback_enabled:
+                            play_tactile_chime()
+                        if self._config.settings.show_hud:
+                            lbl = system_action_display_label(
+                                binding.target.system_action,
+                                binding.target.custom_hotkey,
+                            )
+                            self._hud.show_action_toast(lbl, duration_ms=1100)
+                    else:
+                        res = self._wm.focus_or_launch(binding.target)
+                        if res in ("focused", "launched") and self._config.settings.sound_feedback_enabled:
+                            play_tactile_chime()
+                        if self._config.settings.show_hud:
+                            if res == "focused":
+                                msg = f"Đã chuyển sang {binding.target.display_name}"
+                            elif res == "launched":
+                                msg = f"Đang mở {binding.target.display_name}"
+                            else:
+                                msg = f"Không mở được {binding.target.display_name}"
+                            self._hud.show_action_toast(
+                                msg,
+                                icon=self._get_exe_icon(binding.target.exe_path),
+                            )
             return
 
         if self._config.settings.show_hud:
@@ -295,6 +371,11 @@ class GestureSwitchApp(QObject):
                 power_mode=config.settings.camera_power_mode,
                 motion_gate_enabled=config.settings.motion_gate_enabled,
                 idle_sleep_seconds=config.settings.camera_idle_sleep_minutes * 60.0,
+            )
+        if hasattr(self._camera, "set_roi"):
+            self._camera.set_roi(
+                config.settings.roi_enabled,
+                config.settings.detection_roi,
             )
 
         if self._hotkey_filter is not None:
@@ -344,6 +425,8 @@ class GestureSwitchApp(QObject):
             extra_named_poses=self._switch_named_poses(exclude_action=action),
             on_live_trigger_pause=self._set_live_from_recorder,
             initial_pose=current,
+            roi_enabled=self._config.settings.roi_enabled,
+            detection_roi=self._config.settings.detection_roi,
             parent=self._settings_window,
         )
         self._active_recorder = dlg
@@ -392,6 +475,8 @@ class GestureSwitchApp(QObject):
             on_live_trigger_pause=self._set_live_from_recorder,
             initial_binding=initial,
             extra_named_poses=self._switch_named_poses(),
+            roi_enabled=self._config.settings.roi_enabled,
+            detection_roi=self._config.settings.detection_roi,
             parent=self._settings_window,
         )
         self._active_recorder = dlg
@@ -440,8 +525,77 @@ class GestureSwitchApp(QObject):
             if app is not None:
                 app.quit()
 
+    def export_config(self) -> None:
+        dest, _ = QFileDialog.getSaveFileName(
+            self._settings_window,
+            "Sao lưu cấu hình GestureSwitch",
+            "gestureswitch-backup.json",
+            "JSON Backup (*.json)",
+        )
+        if not dest:
+            return
+        try:
+            self._store.export_to(self._config, Path(dest))
+            QMessageBox.information(
+                self._settings_window,
+                "Đã sao lưu cấu hình",
+                f"Đã lưu bản sao lưu thành công tại:\n{dest}",
+            )
+        except Exception as exc:
+            QMessageBox.warning(
+                self._settings_window,
+                "Lỗi sao lưu",
+                f"Không thể xuất file cấu hình: {exc}",
+            )
+
+    def import_config(self) -> None:
+        src, _ = QFileDialog.getOpenFileName(
+            self._settings_window,
+            "Khôi phục cấu hình GestureSwitch",
+            "",
+            "JSON Backup (*.json)",
+        )
+        if not src:
+            return
+        try:
+            loaded = self._store.import_from(Path(src))
+            self._settings_window.refresh_from_config(loaded)
+            self._on_config_changed(loaded)
+            QMessageBox.information(
+                self._settings_window,
+                "Đã khôi phục cấu hình",
+                f"Đã nạp lại cấu hình thành công ({len(loaded.bindings)} cử chỉ)!",
+            )
+        except Exception as exc:
+            QMessageBox.warning(
+                self._settings_window,
+                "Lỗi khôi phục",
+                f"File cấu hình không hợp lệ hoặc bị lỗi: {exc}",
+            )
+
+    def create_desktop_shortcut_action(self) -> None:
+        target = (
+            Path(sys.executable)
+            if getattr(sys, "frozen", False)
+            else Path(__file__).resolve().parents[2] / "run_silent.vbs"
+        )
+        try:
+            lnk = create_desktop_shortcut(target)
+            QMessageBox.information(
+                self._settings_window,
+                "Đã tạo Shortcut Desktop",
+                f"Đã tạo biểu tượng GestureSwitch ngoài Desktop:\n{lnk}",
+            )
+        except Exception as exc:
+            QMessageBox.warning(
+                self._settings_window,
+                "Không thể tạo Shortcut",
+                f"Lỗi khi tạo shortcut Desktop: {exc}",
+            )
+
     def shutdown(self) -> None:
         self._tick_timer.stop()
+        self._auto_pause_timer.stop()
         if self._hotkey_filter is not None:
             self._hotkey_filter.unregister()
             app = QApplication.instance()

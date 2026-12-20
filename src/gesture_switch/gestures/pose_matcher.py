@@ -16,6 +16,7 @@ from gesture_switch.gestures.features import (
     pose_similarity,
 )
 from gesture_switch.gestures.preset_gestures import classify_preset_gesture
+from gesture_switch.windows.system_actions import REPEATABLE_SYSTEM_ACTIONS
 from gesture_switch.models import (
     AppBinding,
     DetectedHand,
@@ -58,6 +59,7 @@ class _PoseEntry:
     pose: PoseTemplate
     hold_ms: int
     repeatable: bool
+    repeat_ms: int = 700
 
 
 def hand_modes_overlap(a: HandMode, b: HandMode) -> bool:
@@ -207,6 +209,7 @@ class PoseMatcher:
                     pose=switch_left.pose,
                     hold_ms=self._switch_hold_ms,
                     repeatable=True,
+                    repeat_ms=self._switch_repeat_ms,
                 )
             )
         if switch_right is not None and switch_right.enabled and switch_right.pose is not None:
@@ -220,11 +223,16 @@ class PoseMatcher:
                     pose=switch_right.pose,
                     hold_ms=self._switch_hold_ms,
                     repeatable=True,
+                    repeat_ms=self._switch_repeat_ms,
                 )
             )
         for b in bindings:
             if not b.enabled:
                 continue
+            is_rep = (
+                b.target.system_action is not None
+                and b.target.system_action in REPEATABLE_SYSTEM_ACTIONS
+            )
             entries.append(
                 _PoseEntry(
                     id=b.id,
@@ -233,8 +241,9 @@ class PoseMatcher:
                     exe_path=b.target.exe_path,
                     kind="launch_app",
                     pose=b.pose,
-                    hold_ms=self._hold_ms,
-                    repeatable=False,
+                    hold_ms=self._switch_hold_ms if is_rep else self._hold_ms,
+                    repeatable=is_rep,
+                    repeat_ms=420 if is_rep else self._switch_repeat_ms,
                 )
             )
         self._entries = entries
@@ -448,11 +457,18 @@ class PoseMatcher:
 
         self._last_match_ms = frame.timestamp_ms
 
-        # Gentle repeat step while continuing to hold a switch_left / switch_right pose
+        # Gentle repeat step while continuing to hold a switch or repeatable system action pose
         if matched.repeatable and self._repeating_switch_id == matched.id:
-            if (frame.timestamp_ms - self._last_repeat_ms) >= self._switch_repeat_ms:
+            if (frame.timestamp_ms - self._last_repeat_ms) >= matched.repeat_ms:
                 self._last_repeat_ms = frame.timestamp_ms
-                return GestureEvent(kind=matched.kind, label=matched.name), None
+                return (
+                    GestureEvent(
+                        kind=matched.kind,
+                        binding_id=matched.id if matched.kind == "launch_app" else None,
+                        label=matched.app_name if matched.kind == "launch_app" else matched.name,
+                    ),
+                    None,
+                )
             return None, None
 
         # Cooldown check for app-launch poses
@@ -484,7 +500,14 @@ class PoseMatcher:
             if matched.repeatable:
                 self._repeating_switch_id = matched.id
                 self._last_repeat_ms = frame.timestamp_ms
-                return GestureEvent(kind=matched.kind, label=matched.name), hold
+                return (
+                    GestureEvent(
+                        kind=matched.kind,
+                        binding_id=matched.id if matched.kind == "launch_app" else None,
+                        label=matched.app_name if matched.kind == "launch_app" else matched.name,
+                    ),
+                    hold,
+                )
             self._last_trigger_ms[matched.id] = frame.timestamp_ms
             self._awaiting_release_id = matched.id
             return (

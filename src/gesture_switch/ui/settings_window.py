@@ -40,6 +40,7 @@ from gesture_switch.ui.animated_backdrop import AnimatedBackdropWidget
 from gesture_switch.ui.preview_widget import CameraPreviewWidget
 from gesture_switch.ui.tray_app import make_tray_icon
 from gesture_switch.vision.camera_worker import CameraDevice
+from gesture_switch.windows.system_actions import system_action_display_label
 
 STUDIO_GLASS_QSS = """
 QMainWindow { background-color: #080c16; }
@@ -164,13 +165,16 @@ class SettingsWindow(QMainWindow):
         on_preview_hud: Callable[[], None] | None = None,
         on_refresh_cameras: Callable[[], None] | None = None,
         on_reboot_app: Callable[[], None] | None = None,
+        on_export_config: Callable[[], None] | None = None,
+        on_import_config: Callable[[], None] | None = None,
+        on_create_shortcut: Callable[[], None] | None = None,
         available_cameras: list[CameraDevice] | None = None,
         parent=None,
     ) -> None:
         super().__init__(parent)
-        self.setWindowTitle("GestureSwitch — Studio Điều Khiển Cử Chỉ 3D")
+        self.setWindowTitle("GestureSwitch v0.2 — Studio Điều Khiển Cử Chỉ 3D")
         self.setWindowIcon(make_tray_icon("active"))
-        self.setMinimumSize(980, 620)
+        self.setMinimumSize(980, 640)
         self.setStyleSheet(STUDIO_GLASS_QSS)
 
         self._config = config
@@ -184,6 +188,9 @@ class SettingsWindow(QMainWindow):
         self._on_preview_hud = on_preview_hud
         self._on_refresh_cameras = on_refresh_cameras
         self._on_reboot_app = on_reboot_app
+        self._on_export_config = on_export_config
+        self._on_import_config = on_import_config
+        self._on_create_shortcut = on_create_shortcut
         self._available_cameras: list[CameraDevice] = (
             list(available_cameras)
             if available_cameras
@@ -208,9 +215,9 @@ class SettingsWindow(QMainWindow):
         header_row = QHBoxLayout()
         brand_col = QVBoxLayout()
         brand_col.setSpacing(1)
-        brand = QLabel("✦  GestureSwitch")
+        brand = QLabel("✦  GestureSwitch  v0.2")
         brand.setStyleSheet("font-size: 16pt; font-weight: 800; color: #f8fafc; letter-spacing: 0.4px;")
-        subtitle = QLabel("Điều khiển cửa sổ & mở ứng dụng bằng cử chỉ tay 3D • Dynamic Island")
+        subtitle = QLabel("20 cử chỉ 3D • Vùng nhận diện lưới kéo • Lệnh nhanh & Dynamic Island")
         subtitle.setStyleSheet("font-size: 9pt; color: #94a3b8;")
         brand_col.addWidget(brand)
         brand_col.addWidget(subtitle)
@@ -249,7 +256,23 @@ class SettingsWindow(QMainWindow):
         left_layout.addLayout(cam_row)
 
         self._preview = CameraPreviewWidget()
+        self._preview.roi_changed.connect(self._on_preview_roi_changed)
         left_layout.addWidget(self._preview, 1)
+
+        roi_row = QHBoxLayout()
+        roi_row.setSpacing(8)
+        self._roi_check = QCheckBox("🔲 Giới hạn vùng nhận (kéo lưới trên cam)")
+        self._roi_check.setToolTip(
+            "Chỉ nhận cử chỉ trong khung lưới màu xanh — kéo góc hoặc thân khung để chỉnh vùng."
+        )
+        self._roi_check.stateChanged.connect(self._on_roi_checkbox_changed)
+        roi_row.addWidget(self._roi_check, 1)
+        reset_roi_btn = QPushButton("↺ Đặt lại lưới")
+        reset_roi_btn.setProperty("secondary", True)
+        reset_roi_btn.setToolTip("Đưa khung lưới nhận diện về giữa màn hình camera")
+        reset_roi_btn.clicked.connect(self._reset_roi_box)
+        roi_row.addWidget(reset_roi_btn)
+        left_layout.addLayout(roi_row)
 
         self._cam_status_label = QLabel("Đang khởi động camera...")
         self._cam_status_label.setStyleSheet("color: #94a3b8; font-size: 9pt;")
@@ -299,7 +322,7 @@ class SettingsWindow(QMainWindow):
 
         nav_labels = [
             "⚡ Chuyển app",
-            "🚀 Mở app & Profile",
+            "🚀 App, Profile & Lệnh",
             "⚙️ Cài đặt & Làm mát",
         ]
         for idx, text in enumerate(nav_labels):
@@ -414,7 +437,7 @@ class SettingsWindow(QMainWindow):
         layout.setSpacing(10)
 
         top = QHBoxLayout()
-        info = QLabel("Gán cử chỉ chuẩn 3D cho ứng dụng PC hoặc từng Profile trình duyệt riêng.")
+        info = QLabel("Gán 20 cử chỉ 3D cho ứng dụng PC, Profile trình duyệt, điều khiển Media hoặc phím tắt.")
         info.setStyleSheet("color: #94a3b8; font-size: 9.5pt;")
         info.setWordWrap(True)
         add_btn = QPushButton("+ Thêm cử chỉ mới")
@@ -484,6 +507,12 @@ class SettingsWindow(QMainWindow):
         self._sleep_combo.currentIndexChanged.connect(self._emit_settings_update)
         sleep_row.addWidget(self._sleep_combo)
         cool_v.addLayout(sleep_row)
+
+        self._auto_pause_check = QCheckBox(
+            "🎥 Tự nhả camera khi họp (Zoom, Teams, OBS) hoặc chơi game toàn màn hình"
+        )
+        self._auto_pause_check.stateChanged.connect(self._emit_settings_update)
+        cool_v.addWidget(self._auto_pause_check)
         layout.addWidget(cool_card)
 
         # Card 2: Recognition & Dynamic Island
@@ -539,6 +568,10 @@ class SettingsWindow(QMainWindow):
         self._hud_check.stateChanged.connect(self._emit_settings_update)
         rec_v.addWidget(self._hud_check)
 
+        self._sound_check = QCheckBox("🔊 Phát âm thanh 'pop' êm tai khi kích hoạt lệnh thành công")
+        self._sound_check.stateChanged.connect(self._emit_settings_update)
+        rec_v.addWidget(self._sound_check)
+
         r_fx = QHBoxLayout()
         r_fx.addWidget(QLabel("Hiệu ứng:"))
         self._effect_combo = QComboBox()
@@ -573,6 +606,28 @@ class SettingsWindow(QMainWindow):
         self._autostart_check = QCheckBox("Tự khởi động cùng Windows (chạy gọn dưới khay hệ thống)")
         self._autostart_check.stateChanged.connect(self._emit_settings_update)
         sys_v.addWidget(self._autostart_check)
+
+        tools_row = QHBoxLayout()
+        tools_row.setSpacing(8)
+        export_btn = QPushButton("💾 Sao lưu cấu hình")
+        export_btn.setProperty("secondary", True)
+        export_btn.clicked.connect(
+            lambda: self._on_export_config() if self._on_export_config else None
+        )
+        import_btn = QPushButton("📂 Khôi phục")
+        import_btn.setProperty("secondary", True)
+        import_btn.clicked.connect(
+            lambda: self._on_import_config() if self._on_import_config else None
+        )
+        shortcut_btn = QPushButton("📌 Shortcut Desktop")
+        shortcut_btn.setProperty("secondary", True)
+        shortcut_btn.clicked.connect(
+            lambda: self._on_create_shortcut() if self._on_create_shortcut else None
+        )
+        tools_row.addWidget(export_btn)
+        tools_row.addWidget(import_btn)
+        tools_row.addWidget(shortcut_btn)
+        sys_v.addLayout(tools_row)
         layout.addWidget(sys_card)
 
         layout.addStretch(1)
@@ -634,6 +689,10 @@ class SettingsWindow(QMainWindow):
             sl_idx = self._sleep_combo.findData(s.camera_idle_sleep_minutes)
             if sl_idx >= 0:
                 self._sleep_combo.setCurrentIndex(sl_idx)
+            self._auto_pause_check.setChecked(s.auto_pause_on_meeting)
+
+            self._roi_check.setChecked(s.roi_enabled)
+            self._preview.set_roi(s.roi_enabled, s.detection_roi, editable=True)
 
             idx = self._boundary_combo.findData(s.boundary_mode.value)
             if idx >= 0:
@@ -645,6 +704,7 @@ class SettingsWindow(QMainWindow):
             self._hold_spin.setValue(s.pose_hold_seconds)
             self._hotkey_edit.setText(s.pause_hotkey)
             self._hud_check.setChecked(s.show_hud)
+            self._sound_check.setChecked(s.sound_feedback_enabled)
             fx_idx = self._effect_combo.findData(s.hud_effect_style.value)
             if fx_idx >= 0:
                 self._effect_combo.setCurrentIndex(fx_idx)
@@ -715,9 +775,14 @@ class SettingsWindow(QMainWindow):
         else:
             pose_tag = "🎯 Dáng 3D tự ghi" if binding.pose.space == "world_3d" else "🎯 Dáng 2D tự ghi"
         prof_part = f"  •  🌐 {binding.target.profile_name}" if binding.target.profile_name else ""
-        sub = QLabel(
-            f"{pose_tag}  •  {_hand_mode_label(binding.pose.hand_mode)}{prof_part}  •  {binding.target.process_name}"
-        )
+        if binding.target.system_action is not None:
+            dest_tag = system_action_display_label(
+                binding.target.system_action, binding.target.custom_hotkey
+            )
+            sub_text = f"{pose_tag}  •  {_hand_mode_label(binding.pose.hand_mode)}  •  {dest_tag}"
+        else:
+            sub_text = f"{pose_tag}  •  {_hand_mode_label(binding.pose.hand_mode)}{prof_part}  •  {binding.target.process_name}"
+        sub = QLabel(sub_text)
         sub.setStyleSheet("color: #94a3b8; font-size: 9pt;")
         meta.addWidget(title)
         meta.addWidget(sub)
@@ -745,6 +810,31 @@ class SettingsWindow(QMainWindow):
         self._rebuild_bindings_list()
         self._on_config_changed(self._config)
 
+    def _on_roi_checkbox_changed(self) -> None:
+        if self._syncing_ui:
+            return
+        enabled = self._roi_check.isChecked()
+        self._preview.set_roi(enabled, self._config.settings.detection_roi, editable=True)
+        self._emit_settings_update()
+
+    def _on_preview_roi_changed(self, roi: list[float]) -> None:
+        if self._syncing_ui:
+            return
+        self._config.settings.detection_roi = list(roi)
+        self._on_config_changed(self._config)
+
+    def _reset_roi_box(self) -> None:
+        default_roi = [0.15, 0.10, 0.85, 0.85]
+        self._config.settings.detection_roi = default_roi
+        if not self._roi_check.isChecked():
+            self._syncing_ui = True
+            try:
+                self._roi_check.setChecked(True)
+            finally:
+                self._syncing_ui = False
+        self._preview.set_roi(True, default_roi, editable=True)
+        self._emit_settings_update()
+
     def _emit_settings_update(self) -> None:
         if self._syncing_ui:
             return
@@ -756,6 +846,9 @@ class SettingsWindow(QMainWindow):
         s.motion_gate_enabled = self._motion_gate_check.isChecked()
         sleep_data = self._sleep_combo.currentData()
         s.camera_idle_sleep_minutes = int(sleep_data) if sleep_data is not None else 0
+        s.roi_enabled = self._roi_check.isChecked()
+        s.detection_roi = self._preview.roi()
+        s.auto_pause_on_meeting = self._auto_pause_check.isChecked()
 
         raw_boundary = self._boundary_combo.currentData()
         s.boundary_mode = BoundaryMode(raw_boundary) if raw_boundary else BoundaryMode.WRAP
@@ -764,6 +857,7 @@ class SettingsWindow(QMainWindow):
         s.pose_hold_seconds = float(self._hold_spin.value())
         s.pause_hotkey = self._hotkey_edit.text().strip() or "Ctrl+Alt+G"
         s.show_hud = self._hud_check.isChecked()
+        s.sound_feedback_enabled = self._sound_check.isChecked()
         raw_fx = self._effect_combo.currentData()
         s.hud_effect_style = HudEffectStyle(raw_fx) if raw_fx else HudEffectStyle.APPLE_GLOW
         s.start_with_windows = self._autostart_check.isChecked()

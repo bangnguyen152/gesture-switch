@@ -23,6 +23,7 @@ from gesture_switch.models import (
     PresetGesture,
     SwitchAction,
     SwitchPoseBinding,
+    SystemActionKind,
 )
 
 CONFIG_VERSION = 2
@@ -120,6 +121,12 @@ def _serialize_binding(binding: AppBinding) -> dict[str, Any]:
             "launch_args": list(binding.target.launch_args),
             "profile_name": binding.target.profile_name,
             "profile_dir": binding.target.profile_dir,
+            "system_action": (
+                binding.target.system_action.value
+                if binding.target.system_action is not None
+                else None
+            ),
+            "custom_hotkey": binding.target.custom_hotkey,
         },
         "pose": _serialize_pose(binding.pose),
     }
@@ -131,20 +138,39 @@ def _deserialize_binding(data: dict[str, Any]) -> AppBinding:
     if pose is None:
         raise ValueError("Binding missing valid pose template")
     raw_args = tgt.get("launch_args", [])
+    raw_sys = tgt.get("system_action")
+    sys_action = SystemActionKind(raw_sys) if raw_sys else None
     return AppBinding(
         id=str(data["id"]),
         name=str(data["name"]),
         enabled=bool(data.get("enabled", True)),
         target=AppTarget(
             display_name=str(tgt["display_name"]),
-            exe_path=str(tgt["exe_path"]),
-            process_name=str(tgt["process_name"]),
+            exe_path=str(tgt.get("exe_path", "")),
+            process_name=str(tgt.get("process_name", "")),
             launch_args=[str(a) for a in raw_args] if isinstance(raw_args, list) else [],
             profile_name=str(tgt.get("profile_name", "")),
             profile_dir=str(tgt.get("profile_dir", "")),
+            system_action=sys_action,
+            custom_hotkey=str(tgt.get("custom_hotkey", "")),
         ),
         pose=pose,
     )
+
+
+def _sanitize_roi(raw: Any) -> list[float]:
+    default = [0.15, 0.10, 0.85, 0.85]
+    if not isinstance(raw, (list, tuple)) or len(raw) != 4:
+        return default
+    try:
+        x1, y1, x2, y2 = [float(v) for v in raw]
+    except (TypeError, ValueError):
+        return default
+    x1 = max(0.0, min(0.85, x1))
+    y1 = max(0.0, min(0.85, y1))
+    x2 = max(x1 + 0.15, min(1.0, x2))
+    y2 = max(y1 + 0.15, min(1.0, y2))
+    return [round(x1, 4), round(y1, 4), round(x2, 4), round(y2, 4)]
 
 
 def _serialize_config(config: AppConfig) -> dict[str, Any]:
@@ -156,12 +182,16 @@ def _serialize_config(config: AppConfig) -> dict[str, Any]:
             "camera_power_mode": s.camera_power_mode.value,
             "motion_gate_enabled": bool(s.motion_gate_enabled),
             "camera_idle_sleep_minutes": int(s.camera_idle_sleep_minutes),
+            "roi_enabled": bool(s.roi_enabled),
+            "detection_roi": _sanitize_roi(s.detection_roi),
             "pose_sensitivity": float(s.pose_sensitivity),
             "pose_hold_seconds": float(s.pose_hold_seconds),
             "switch_hold_seconds": float(s.switch_hold_seconds),
             "boundary_mode": s.boundary_mode.value,
             "show_hud": bool(s.show_hud),
             "hud_effect_style": s.hud_effect_style.value,
+            "sound_feedback_enabled": bool(s.sound_feedback_enabled),
+            "auto_pause_on_meeting": bool(s.auto_pause_on_meeting),
             "pause_hotkey": str(s.pause_hotkey),
             "start_with_windows": bool(s.start_with_windows),
         },
@@ -182,6 +212,8 @@ def _deserialize_config(raw: dict[str, Any]) -> AppConfig:
         ),
         motion_gate_enabled=bool(s_raw.get("motion_gate_enabled", True)),
         camera_idle_sleep_minutes=max(0, int(s_raw.get("camera_idle_sleep_minutes", 0))),
+        roi_enabled=bool(s_raw.get("roi_enabled", False)),
+        detection_roi=_sanitize_roi(s_raw.get("detection_roi")),
         pose_sensitivity=float(s_raw.get("pose_sensitivity", 0.78)),
         pose_hold_seconds=float(s_raw.get("pose_hold_seconds", 0.5)),
         switch_hold_seconds=float(s_raw.get("switch_hold_seconds", 0.35)),
@@ -190,6 +222,8 @@ def _deserialize_config(raw: dict[str, Any]) -> AppConfig:
         hud_effect_style=HudEffectStyle(
             s_raw.get("hud_effect_style", HudEffectStyle.APPLE_GLOW.value)
         ),
+        sound_feedback_enabled=bool(s_raw.get("sound_feedback_enabled", True)),
+        auto_pause_on_meeting=bool(s_raw.get("auto_pause_on_meeting", True)),
         pause_hotkey=str(s_raw.get("pause_hotkey", "Ctrl+Alt+G")),
         start_with_windows=bool(s_raw.get("start_with_windows", False)),
     )
@@ -242,3 +276,12 @@ class ConfigStore:
             except OSError:
                 pass
             raise
+
+    def export_to(self, config: AppConfig, dest: Path) -> None:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        payload = json.dumps(_serialize_config(config), indent=2, ensure_ascii=False)
+        dest.write_text(payload, encoding="utf-8")
+
+    def import_from(self, src: Path) -> AppConfig:
+        raw = json.loads(src.read_text(encoding="utf-8"))
+        return _deserialize_config(raw)
