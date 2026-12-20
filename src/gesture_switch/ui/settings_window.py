@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from gesture_switch import __version__
 from gesture_switch.gestures.preset_gestures import preset_display_label
 from gesture_switch.models import (
     AppBinding,
@@ -93,6 +94,11 @@ QPushButton[resumeActive="true"] {
     color: #ecfdf5;
 }
 QPushButton[resumeActive="true"]:hover { background: #34d399; color: #052e16; }
+QPushButton[updateReady="true"] {
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #059669, stop:1 #0284c7);
+    color: #ffffff; border: 1px solid #34d399;
+}
+QPushButton[updateReady="true"]:hover { background: #10b981; }
 QPushButton[danger="true"] {
     background-color: rgba(127, 29, 29, 215); color: #fecaca;
     border: 1px solid rgba(248, 113, 113, 55);
@@ -168,11 +174,12 @@ class SettingsWindow(QMainWindow):
         on_export_config: Callable[[], None] | None = None,
         on_import_config: Callable[[], None] | None = None,
         on_create_shortcut: Callable[[], None] | None = None,
+        on_check_updates: Callable[[], None] | None = None,
         available_cameras: list[CameraDevice] | None = None,
         parent=None,
     ) -> None:
         super().__init__(parent)
-        self.setWindowTitle("GestureSwitch v0.2 — Studio Điều Khiển Cử Chỉ 3D")
+        self.setWindowTitle(f"GestureSwitch v{__version__} — Studio Điều Khiển Cử Chỉ 3D")
         self.setWindowIcon(make_tray_icon("active"))
         self.setMinimumSize(980, 640)
         self.setStyleSheet(STUDIO_GLASS_QSS)
@@ -191,6 +198,7 @@ class SettingsWindow(QMainWindow):
         self._on_export_config = on_export_config
         self._on_import_config = on_import_config
         self._on_create_shortcut = on_create_shortcut
+        self._on_check_updates = on_check_updates
         self._available_cameras: list[CameraDevice] = (
             list(available_cameras)
             if available_cameras
@@ -215,13 +223,21 @@ class SettingsWindow(QMainWindow):
         header_row = QHBoxLayout()
         brand_col = QVBoxLayout()
         brand_col.setSpacing(1)
-        brand = QLabel("✦  GestureSwitch  v0.2")
+        brand = QLabel(f"✦  GestureSwitch  v{__version__}")
         brand.setStyleSheet("font-size: 16pt; font-weight: 800; color: #f8fafc; letter-spacing: 0.4px;")
         subtitle = QLabel("20 cử chỉ 3D • Vùng nhận diện lưới kéo • Lệnh nhanh & Dynamic Island")
         subtitle.setStyleSheet("font-size: 9pt; color: #94a3b8;")
         brand_col.addWidget(brand)
         brand_col.addWidget(subtitle)
         header_row.addLayout(brand_col, 1)
+
+        self._update_header_btn = QPushButton("⬆️ Cập nhật")
+        self._update_header_btn.setProperty("secondary", True)
+        self._update_header_btn.setToolTip("Kiểm tra & tải phiên bản mới từ GitHub trực tiếp trong phần mềm")
+        self._update_header_btn.clicked.connect(
+            lambda: self._on_check_updates() if self._on_check_updates else None
+        )
+        header_row.addWidget(self._update_header_btn)
 
         self._status_pill = QLabel("● Đang khởi động...")
         self._status_pill.setProperty("statusPill", "active")
@@ -628,6 +644,13 @@ class SettingsWindow(QMainWindow):
         tools_row.addWidget(import_btn)
         tools_row.addWidget(shortcut_btn)
         sys_v.addLayout(tools_row)
+
+        upd_btn = QPushButton(f"⬆️ Kiểm tra cập nhật online (hiện tại v{__version__})")
+        upd_btn.setProperty("secondary", True)
+        upd_btn.clicked.connect(
+            lambda: self._on_check_updates() if self._on_check_updates else None
+        )
+        sys_v.addWidget(upd_btn)
         layout.addWidget(sys_card)
 
         layout.addStretch(1)
@@ -862,6 +885,18 @@ class SettingsWindow(QMainWindow):
         s.hud_effect_style = HudEffectStyle(raw_fx) if raw_fx else HudEffectStyle.APPLE_GLOW
         s.start_with_windows = self._autostart_check.isChecked()
         self._on_config_changed(self._config)
+
+    def set_update_available(self, version: str | None) -> None:
+        if version:
+            self._update_header_btn.setText(f"✨ Có v{version}")
+            self._update_header_btn.setProperty("secondary", False)
+            self._update_header_btn.setProperty("updateReady", True)
+        else:
+            self._update_header_btn.setText("⬆️ Cập nhật")
+            self._update_header_btn.setProperty("secondary", True)
+            self._update_header_btn.setProperty("updateReady", False)
+        self._update_header_btn.style().unpolish(self._update_header_btn)
+        self._update_header_btn.style().polish(self._update_header_btn)
 
     def update_camera_preview(
         self, rgb: np.ndarray, hand_frame: HandFrame, status_text: str

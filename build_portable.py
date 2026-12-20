@@ -83,11 +83,19 @@ def _is_dist_locked(dist_dir: Path) -> bool:
 
 
 def _pick_dist_dir() -> Path:
-    for name in ("dist-v0.2.0", "dist", "dist-portable", "dist-v0.2.0-new"):
+    override = os.environ.get("GESTURESWITCH_DIST_DIR", "").strip()
+    if override:
+        return Path(override).resolve()
+    sys.path.insert(0, str(ROOT / "src"))
+    try:
+        from gesture_switch import __version__ as ver
+    except Exception:
+        ver = "latest"
+    for name in (f"dist-v{ver}", "dist", "dist-portable", f"dist-v{ver}-new"):
         cand = ROOT / name
         if not _is_dist_locked(cand):
             return cand
-    return ROOT / "dist-v0.2.0-alt"
+    return ROOT / f"dist-v{ver}-alt"
 
 
 def main() -> int:

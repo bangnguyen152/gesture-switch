@@ -30,6 +30,8 @@ from gesture_switch.ui.hud_overlay import HudOverlay
 from gesture_switch.ui.recorder_dialogs import PoseRecorderDialog, SwitchPoseRecorderDialog
 from gesture_switch.ui.settings_window import SettingsWindow
 from gesture_switch.ui.tray_app import GlobalHotkeyFilter, SystemTrayController
+from gesture_switch.ui.update_dialog import UpdateDialog
+from gesture_switch.updater import ReleaseInfo, UpdateCheckWorker, spawn_windows_self_updater
 from gesture_switch.vision.camera_worker import CameraWorker, list_available_cameras
 from gesture_switch.windows.switcher_session import SwitcherSession
 from gesture_switch.windows.system_actions import (
@@ -88,6 +90,7 @@ class GestureSwitchApp(QObject):
         camera_worker: Any | None = None,
         enable_tray: bool = True,
         enable_hotkey: bool = True,
+        enable_update_check: bool | None = None,
         on_release_mutex: Callable[[], None] | None = None,
         on_spawn_relaunch: Callable[[bool], None] | None = None,
         on_quit_loop: Callable[[], None] | None = None,
@@ -123,6 +126,11 @@ class GestureSwitchApp(QObject):
         self._auto_paused_reason: str | None = None
         self._last_status_text = ""
         self._active_recorder: PoseRecorderDialog | SwitchPoseRecorderDialog | None = None
+        self._enable_update_check = (
+            bool(enable_update_check) if enable_update_check is not None else bool(enable_tray)
+        )
+        self._latest_release: ReleaseInfo | None = None
+        self._bg_update_worker: UpdateCheckWorker | None = None
 
         self._settings_window = SettingsWindow(
             config=self._config,
@@ -139,6 +147,7 @@ class GestureSwitchApp(QObject):
             on_export_config=self.export_config,
             on_import_config=self.import_config,
             on_create_shortcut=self.create_desktop_shortcut_action,
+            on_check_updates=self.open_update_dialog,
             available_cameras=list_available_cameras(),
         )
 
@@ -179,6 +188,8 @@ class GestureSwitchApp(QObject):
         self._tick_timer.start()
         self._auto_pause_timer.start()
         self._camera.start()
+        if self._enable_update_check:
+            QTimer.singleShot(4500, self._check_updates_silently)
         if show_settings:
             self.show_settings()
 
@@ -592,6 +603,56 @@ class GestureSwitchApp(QObject):
                 "Không thể tạo Shortcut",
                 f"Lỗi khi tạo shortcut Desktop: {exc}",
             )
+
+    def _check_updates_silently(self) -> None:
+        if self._bg_update_worker is not None and self._bg_update_worker.isRunning():
+            return
+        self._bg_update_worker = UpdateCheckWorker(parent=self)
+        self._bg_update_worker.finished_check.connect(self._on_silent_update_checked)
+        self._bg_update_worker.start()
+
+    def _on_silent_update_checked(self, info: ReleaseInfo | None, _err: str | None) -> None:
+        if info is None:
+            return
+        self._latest_release = info
+        if info.is_newer:
+            self._settings_window.set_update_available(info.version)
+            if self._config.settings.show_hud:
+                self._hud.show_action_toast(
+                    f"✨ Có bản mới GestureSwitch v{info.version} — mở Cài đặt để cập nhật",
+                    duration_ms=2800,
+                )
+
+    def open_update_dialog(self) -> None:
+        dlg = UpdateDialog(
+            on_apply_update=self.apply_staged_update,
+            cached_release=self._latest_release if (self._latest_release and self._latest_release.is_newer) else None,
+            parent=self._settings_window,
+        )
+        dlg.exec()
+
+    def apply_staged_update(self, staged_app_dir: Path) -> None:
+        """Cleanly exit current portable EXE and hand off file swap + relaunch to updater script."""
+        try:
+            self._store.save(self._config)
+        except OSError:
+            pass
+        install_dir = Path(sys.executable).resolve().parent
+        self.shutdown()
+        if self._on_release_mutex is not None:
+            self._on_release_mutex()
+        spawn_windows_self_updater(
+            install_dir=install_dir,
+            staged_app_dir=staged_app_dir,
+            exe_name=Path(sys.executable).name,
+            wait_pid=os.getpid(),
+        )
+        if self._on_quit_loop is not None:
+            self._on_quit_loop()
+        else:
+            app = QApplication.instance()
+            if app is not None:
+                app.quit()
 
     def shutdown(self) -> None:
         self._tick_timer.stop()

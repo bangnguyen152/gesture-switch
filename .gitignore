@@ -4,7 +4,10 @@ __pycache__/
 .pytest_cache/
 dist/
 dist-*/
+release-dist/
 build/
+assets/models/
+*.zip
 *.spec
 *.egg-info/
 .superpowers/

@@ -1,0 +1,70 @@
+name: Build & Release Windows Portable
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install Python 3.12 & dependencies
+        shell: pwsh
+        run: |
+          uv python install 3.12
+          uv sync --extra dev --extra build
+
+      - name: Run full test suite
+        shell: pwsh
+        run: uv run --no-sync pytest -v
+
+      - name: Download MediaPipe Hand Landmarker model for offline portable bundle
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "assets/models" | Out-Null
+          Invoke-WebRequest -Uri "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/latest/hand_landmarker.task" -OutFile "assets/models/hand_landmarker.task"
+
+      - name: Build Portable GestureSwitch.exe
+        shell: pwsh
+        env:
+          GESTURESWITCH_DIST_DIR: ${{ github.workspace }}\release-dist
+        run: uv run --no-sync python build_portable.py
+
+      - name: Package Portable ZIP
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          if (-not $tag.StartsWith("v")) {
+            $ver = uv run --no-sync python -c "import gesture_switch; print(gesture_switch.__version__)"
+            $tag = "v$ver"
+          }
+          $zipName = "GestureSwitch-$tag-windows.zip"
+          uv run --no-sync python -c "import pathlib, zipfile; root = pathlib.Path('release-dist/GestureSwitch'); zf = zipfile.ZipFile('$zipName', 'w', zipfile.ZIP_DEFLATED); [zf.write(p, (pathlib.Path('GestureSwitch') / p.relative_to(root)).as_posix()) for p in root.rglob('*') if p.is_file()]; zf.close(); print('Packaged', '$zipName')"
+          echo "ZIP_NAME=$zipName" >> $env:GITHUB_ENV
+          echo "RELEASE_TAG=$tag" >> $env:GITHUB_ENV
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ZIP_NAME }}
+          path: ${{ env.ZIP_NAME }}
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: ${{ env.ZIP_NAME }}
